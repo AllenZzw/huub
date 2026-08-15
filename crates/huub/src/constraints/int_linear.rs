@@ -3,6 +3,8 @@
 //! constraint enforce a condition on the sum of (linear transformations of)
 //! integer decision variables.
 
+pub(crate) mod census;
+
 use std::{any::TypeId, num::NonZero};
 
 use itertools::{Either, Itertools};
@@ -34,6 +36,39 @@ use crate::{
 	},
 	views::{LinearBoolView, LinearView},
 };
+
+/// The shape of an all-Boolean integer linear constraint.
+///
+/// Named for what the constraint *says* rather than for the machinery that
+/// would realise it, so that an encoding can be chosen against the shape rather
+/// than fall out of whichever code path is tried first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoolShape {
+	/// `k = n - 1` under `=`: exactly one literal is false.
+	AllButOne,
+	/// `k = 0`: every literal is forced false.
+	AllFalse,
+	/// `k = n` under `=`: every literal is forced true.
+	AllTrue,
+	/// `k = 1` under `<=`: at most one literal is true.
+	AtMostOne,
+	/// `1 < k < n - 1`: a genuine cardinality constraint.
+	Cardinality,
+	/// `k = n - 1` under `<=`: the literals are not all true, which is one
+	/// clause over their negations.
+	Clause,
+	/// `k = 1` under `=`: exactly one literal is true.
+	ExactlyOne,
+	/// A literal count the sum is forbidden to take, under `!=`.
+	NotExactlyK,
+	/// The scales differ, so the constraint weighs its literals rather than
+	/// counting them.
+	PseudoBoolean,
+	/// Satisfied by every assignment of the literals.
+	Trivial,
+	/// Satisfied by no assignment of the literals.
+	Unsatisfiable,
+}
 
 /// A type with twice the bit width of [`IntVal`], allowing for large
 /// intermediate value computation.
@@ -151,6 +186,157 @@ pub(crate) enum Reification {
 	ReifiedBy(model::View<bool>),
 }
 
+/// Whether the solutions of `s₁·x₁ + s₂·x₂ = c` that lie in decision spans of
+/// `span₁` and `span₂` number at most one.
+///
+/// Solutions form a lattice in which `x₁` steps by `s₂/g` and `x₂` by `s₁/g`,
+/// where `g = gcd(s₁, s₂)`, so at most one lies in the domains exactly when one
+/// span is narrower than the corresponding step. The right-hand side does not
+/// enter: it decides *which* lattice points exist, not how far apart they are.
+///
+/// Taking the divisor is what makes this sound. Comparing a span against `s₂`
+/// alone declares `2·b₁ + 2·b₂ = 2` to have one solution when it has two.
+fn admits_one_solution(s1: IntVal, span1: IntVal, s2: IntVal, span2: IntVal) -> bool {
+	let Ok(g) = IntVal::try_from(gcd(s1.unsigned_abs(), s2.unsigned_abs())) else {
+		return false;
+	};
+	span1 < s2.abs() / g || span2 < s1.abs() / g
+}
+
+/// Classify an all-Boolean integer linear constraint by the shape of its terms.
+///
+/// Returns the shape and the literal count that names it, or [`None`] when a
+/// term is not Boolean, so the constraint is a general integer one.
+///
+/// A Boolean term is `scaleᵢ·lᵢ + offsetᵢ` with every `scaleᵢ >= 1`, because
+/// [`LinearBoolView::new`] normalises a non-positive scale by flipping the
+/// literal. When the scales are all equal the constraint counts literals rather
+/// than weighing them, and dividing through by that common scale leaves a bound
+/// `k` that names the shape. When they differ there is no such `k`, and only
+/// the right-hand side's position relative to the reachable range `[0, Σaᵢ]`
+/// classifies the constraint; the returned bound is then `0` and carries no
+/// meaning.
+///
+/// The right-hand side is taken as a [`DoubleIntVal`], which every
+/// [`OverflowMode::Accumulator`] converts into, so that a constraint carrying a
+/// value too large for a coefficient is still classified rather than declined.
+/// Such a value can only lie outside the range the sum reaches, which settles
+/// the constraint. The returned count is of the same width for that reason; it
+/// lies in `0..=n`, and so fits an [`IntVal`], exactly for the shapes that name
+/// a count.
+fn bool_shape(
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	terms: &[solver::View<IntVal>],
+) -> Option<(BoolShape, DoubleIntVal)> {
+	let mut scale: Option<DoubleIntVal> = None;
+	let mut equal_scales = true;
+	let mut offset: DoubleIntVal = 0;
+	// The extreme weights, and the value the sum reaches with every literal
+	// true. Only the weighted case reads them, but taking them here keeps this
+	// to a single pass over the terms.
+	let mut min_scale = DoubleIntVal::MAX;
+	let mut scale_sum: DoubleIntVal = 0;
+	for v in terms {
+		let IntView::Bool(bv) = v.0 else {
+			return None;
+		};
+		// A term count is at most `isize::MAX`, so summing that many values of
+		// [`IntVal`] width stays well inside the double width and needs no
+		// checking. The right-hand side is the caller's, and is the one value
+		// here whose magnitude the types do not bound.
+		let s = DoubleIntVal::from(bv.scale.get());
+		match scale {
+			None => scale = Some(s),
+			Some(first) if first != s => equal_scales = false,
+			Some(_) => {}
+		}
+		min_scale = min_scale.min(s);
+		scale_sum += s;
+		offset += DoubleIntVal::from(bv.offset);
+	}
+	let scale = scale?;
+	let rhs = rhs.checked_sub(offset)?;
+	let n = terms.len() as DoubleIntVal;
+
+	// A weighted sum has no count that names its bound, but the right-hand side
+	// can still sit outside the range `[0, Σaᵢ]` that the sum reaches, or
+	// exactly at one of its ends, and each of those positions settles the
+	// constraint without one. Every weight is positive, so the ends are the
+	// all-false and the all-true assignment.
+	if !equal_scales {
+		return Some((
+			match comparator {
+				LinComparator::LessEq if rhs < 0 => BoolShape::Unsatisfiable,
+				LinComparator::Equal if !(0..=scale_sum).contains(&rhs) => BoolShape::Unsatisfiable,
+				LinComparator::NotEqual if !(0..=scale_sum).contains(&rhs) => BoolShape::Trivial,
+				LinComparator::LessEq if rhs >= scale_sum => BoolShape::Trivial,
+				LinComparator::Equal if rhs == scale_sum => BoolShape::AllTrue,
+				LinComparator::LessEq if rhs < min_scale => BoolShape::AllFalse,
+				LinComparator::Equal if rhs == 0 => BoolShape::AllFalse,
+				_ => BoolShape::PseudoBoolean,
+			},
+			0,
+		));
+	}
+
+	// The left-hand side only takes multiples of `scale`, so a right-hand side
+	// that is not one cannot be met at all.
+	if comparator != LinComparator::LessEq && rhs.rem_euclid(scale) != 0 {
+		return Some((
+			match comparator {
+				LinComparator::Equal => BoolShape::Unsatisfiable,
+				_ => BoolShape::Trivial,
+			},
+			0,
+		));
+	}
+	let k = rhs.div_euclid(scale);
+
+	if comparator == LinComparator::Equal {
+		return Some(if !(0..=n).contains(&k) {
+			(BoolShape::Unsatisfiable, k)
+		} else if k == 0 {
+			(BoolShape::AllFalse, k)
+		} else if k == n {
+			(BoolShape::AllTrue, k)
+		} else if k == 1 {
+			(BoolShape::ExactlyOne, k)
+		} else if k == n - 1 {
+			(BoolShape::AllButOne, k)
+		} else {
+			// A count strictly between the extremes, which needs both bounds
+			// rather than the single clause the ends collapse to.
+			(BoolShape::Cardinality, k)
+		});
+	}
+
+	if comparator == LinComparator::NotEqual {
+		// A count the sum cannot reach forbids nothing.
+		return Some(if !(0..=n).contains(&k) {
+			(BoolShape::Trivial, k)
+		} else {
+			(BoolShape::NotExactlyK, k)
+		});
+	}
+
+	// `Σ(scale·l) <= rhs` is `Σl <= ⌊rhs/scale⌋`: the left-hand side only takes
+	// multiples of `scale`, so the floor loses nothing.
+	Some(if k < 0 {
+		(BoolShape::Unsatisfiable, k)
+	} else if k >= n {
+		(BoolShape::Trivial, k)
+	} else if k == 0 {
+		(BoolShape::AllFalse, k)
+	} else if k == n - 1 {
+		(BoolShape::Clause, k)
+	} else if k == 1 {
+		(BoolShape::AtMostOne, k)
+	} else {
+		(BoolShape::Cardinality, k)
+	})
+}
+
 /// The greatest common divisor of two values, computed using the Euclidean
 /// algorithm.
 ///
@@ -195,6 +381,44 @@ fn normalize_rhs(
 		}
 	}
 	NormalizedRhs::Value(value.div_euclid(divisor))
+}
+
+/// The coefficient a term carries and the span of the decision beneath it, or
+/// [`None`] when the term is a constant.
+fn term_part(slv: &LoweringContext<'_>, t: &solver::View<IntVal>) -> Option<(IntVal, IntVal)> {
+	match t.0 {
+		IntView::Const(_) => None,
+		// A Boolean term is `s·b + o` over a two-valued decision, so it takes part
+		// on the same footing as an integer one. Its span is always one, which is
+		// what makes the uniqueness test free whenever the other coefficient
+		// exceeds one.
+		IntView::Bool(v) => Some((v.scale.get(), 1)),
+		IntView::Linear(v) => {
+			let (lb, ub) = v.var.bounds(slv);
+			Some((v.scale.get(), ub.saturating_sub(lb)))
+		}
+	}
+}
+
+/// The coefficient a term carries, or [`None`] when it is a constant.
+fn term_scale(t: &solver::View<IntVal>) -> Option<IntVal> {
+	match t.0 {
+		IntView::Const(_) => None,
+		IntView::Bool(v) => Some(v.scale.get()),
+		IntView::Linear(v) => Some(v.scale.get()),
+	}
+}
+
+/// Whether the domains of a two-term constraint admit at most one assignment
+/// satisfying the corresponding equality.
+fn unique_two_term_solution(slv: &LoweringContext<'_>, terms: &[solver::View<IntVal>]) -> bool {
+	let [t0, t1] = terms else {
+		return false;
+	};
+	let (Some((s1, span1)), Some((s2, span2))) = (term_part(slv, t0), term_part(slv, t1)) else {
+		return false;
+	};
+	admits_one_solution(s1, span1, s2, span2)
 }
 
 impl<E> Constraint<E> for IntEq
@@ -740,6 +964,45 @@ where
 			}
 		};
 
+		// The shape of the constraint, asked for in the order that an encoding
+		// would have to be chosen in, so that each arm is the place its encoding
+		// will hang off. Every constraint takes exactly one arm, and the tests
+		// are read-only, so today they all fall through to the same propagators.
+
+		if self.comparator != LinComparator::LessEq && unique_two_term_solution(slv, &terms) {
+			// The domains admit at most one solution, so the constraint states a
+			// conjunction of two equality literals rather than a sum.
+			match self.comparator {
+				LinComparator::Equal => census::record(slv, self, &terms, "unique-eq"),
+				_ => census::record(slv, self, &terms, "unique-ne"),
+			}
+		} else if let Some((shape, _)) = bool_shape(self.comparator, rhs.into(), &terms) {
+			// Every term ranges over at most two values, so the constraint counts
+			// or weighs literals.
+			match shape {
+				BoolShape::AllFalse => census::record(slv, self, &terms, "bool-allfalse"),
+				BoolShape::AllTrue => census::record(slv, self, &terms, "bool-alltrue"),
+				BoolShape::Trivial => census::record(slv, self, &terms, "bool-trivial"),
+				BoolShape::Unsatisfiable => census::record(slv, self, &terms, "bool-unsat"),
+				BoolShape::AllButOne => census::record(slv, self, &terms, "bool-allbutone"),
+				BoolShape::ExactlyOne => census::record(slv, self, &terms, "bool-exactly-one"),
+				BoolShape::AtMostOne => census::record(slv, self, &terms, "bool-atmostone"),
+				BoolShape::Cardinality => census::record(slv, self, &terms, "bool-cardinality"),
+				BoolShape::Clause => census::record(slv, self, &terms, "bool-clause"),
+				BoolShape::NotExactlyK => census::record(slv, self, &terms, "bool-not-exactly-k"),
+				BoolShape::PseudoBoolean => census::record(slv, self, &terms, "bool-pseudoboolean"),
+			};
+		} else if let [t0, t1] = terms.as_slice()
+			&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
+			&& s0.abs() == 1
+			&& s1.abs() == 1
+			&& s0 != s1
+		{
+			census::record(slv, self, &terms, "difference-logic");
+		} else {
+			census::record(slv, self, &terms, "others");
+		}
+
 		let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
 
 		match (self.comparator, r) {
@@ -1264,24 +1527,173 @@ where
 
 #[cfg(test)]
 mod tests {
-	use std::num::NonZero;
+	use std::num::{NonZero, NonZeroI32};
 
 	use expect_test::expect;
+	use pindakaas::Lit as RawLit;
 	use tracing_test::traced_test;
 
 	use crate::{
 		IntVal,
 		constraints::int_linear::{
-			DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator, NormalizedRhs,
-			gcd, normalize_rhs,
+			BoolShape, DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator,
+			NormalizedRhs, admits_one_solution, bool_shape, gcd, normalize_rhs,
 		},
 		model::{Model, view::View},
-		solver::{LiteralStrategy, Solver},
+		solver::{self, Decision, LiteralStrategy, Solver, view::integer::IntView},
+		views::LinearBoolView,
 	};
 
 	#[test]
 	fn double_int_val() {
 		assert_eq!(size_of::<DoubleIntVal>(), 2 * size_of::<IntVal>());
+	}
+
+	/// A Boolean term with the given coefficient, over a distinct literal.
+	fn lit(scale: IntVal, index: i32) -> solver::View<IntVal> {
+		solver::View(IntView::Bool(LinearBoolView::new(
+			NonZero::new(scale).unwrap(),
+			0,
+			Decision(RawLit::from_raw(NonZeroI32::new(index).unwrap())),
+		)))
+	}
+
+	#[test]
+	fn test_admits_one_solution() {
+		// `2·b₁ + 2·b₂ = c` has solutions stepping by one, not two. Comparing a
+		// span against the coefficient alone would call this unique when it has
+		// two solutions, which is the soundness bug the divisor exists to stop.
+		assert!(!admits_one_solution(2, 1, 2, 1));
+		// `b₁ + b₂ = c` likewise has two solutions, which is what leaves a
+		// two-literal parity to the Boolean shapes rather than this arm.
+		assert!(!admits_one_solution(1, 1, 1, 1));
+		// `b₁ + 2·b₂ = c` steps by two in `b₁`, which a span of one cannot hold
+		// twice.
+		assert!(admits_one_solution(1, 1, 2, 1));
+		// A sign does not change how far apart the solutions are.
+		assert!(admits_one_solution(-1, 1, 2, 1));
+		// Unit coefficients over wide decisions are never unique.
+		assert!(!admits_one_solution(1, 100, 1, 100));
+		// A common divisor is taken from both coefficients, so scaling the whole
+		// constraint cannot make it unique: `6x + 4y = 12` over `0..=3` has both
+		// `(0, 3)` and `(2, 0)`.
+		assert!(!admits_one_solution(6, 3, 4, 3));
+		// Narrowing one span far enough does make it unique, since `y` then steps
+		// further than its domain reaches.
+		assert!(admits_one_solution(6, 2, 4, 2));
+	}
+
+	#[test]
+	fn test_bool_shape_declines_integer_terms() {
+		let terms = [lit(1, 1), solver::View(IntView::Const(3))];
+		assert_eq!(bool_shape(LinComparator::LessEq, 1, &terms), None);
+	}
+
+	#[test]
+	fn test_bool_shape_equal_scales() {
+		use LinComparator::{Equal, LessEq, NotEqual};
+		let three = [lit(1, 1), lit(1, 2), lit(1, 3)];
+
+		// `<=` names the shape by the count it bounds.
+		assert_eq!(
+			bool_shape(LessEq, -1, &three),
+			Some((BoolShape::Unsatisfiable, -1))
+		);
+		assert_eq!(
+			bool_shape(LessEq, 0, &three),
+			Some((BoolShape::AllFalse, 0))
+		);
+		assert_eq!(
+			bool_shape(LessEq, 1, &three),
+			Some((BoolShape::AtMostOne, 1))
+		);
+		assert_eq!(bool_shape(LessEq, 2, &three), Some((BoolShape::Clause, 2)));
+		assert_eq!(bool_shape(LessEq, 3, &three), Some((BoolShape::Trivial, 3)));
+
+		// `=` pins the count exactly.
+		assert_eq!(bool_shape(Equal, 0, &three), Some((BoolShape::AllFalse, 0)));
+		assert_eq!(
+			bool_shape(Equal, 1, &three),
+			Some((BoolShape::ExactlyOne, 1))
+		);
+		assert_eq!(
+			bool_shape(Equal, 2, &three),
+			Some((BoolShape::AllButOne, 2))
+		);
+		assert_eq!(bool_shape(Equal, 3, &three), Some((BoolShape::AllTrue, 3)));
+		assert_eq!(
+			bool_shape(Equal, 4, &three),
+			Some((BoolShape::Unsatisfiable, 4))
+		);
+
+		// A count strictly between the extremes is a cardinality constraint,
+		// which neither collapses to a clause nor fixes every literal.
+		let four = [lit(1, 1), lit(1, 2), lit(1, 3), lit(1, 4)];
+		assert_eq!(
+			bool_shape(Equal, 2, &four),
+			Some((BoolShape::Cardinality, 2))
+		);
+		assert_eq!(
+			bool_shape(LessEq, 2, &four),
+			Some((BoolShape::Cardinality, 2))
+		);
+
+		// A disequality forbids one count, unless the sum cannot reach it.
+		assert_eq!(
+			bool_shape(NotEqual, 2, &three),
+			Some((BoolShape::NotExactlyK, 2))
+		);
+		assert_eq!(
+			bool_shape(NotEqual, 4, &three),
+			Some((BoolShape::Trivial, 4))
+		);
+
+		// The sum only takes multiples of the common scale.
+		let scaled = [lit(2, 1), lit(2, 2)];
+		assert_eq!(
+			bool_shape(Equal, 3, &scaled),
+			Some((BoolShape::Unsatisfiable, 0))
+		);
+		assert_eq!(
+			bool_shape(NotEqual, 3, &scaled),
+			Some((BoolShape::Trivial, 0))
+		);
+		assert_eq!(
+			bool_shape(Equal, 2, &scaled),
+			Some((BoolShape::ExactlyOne, 1))
+		);
+	}
+
+	#[test]
+	fn test_bool_shape_weighted() {
+		use LinComparator::{Equal, LessEq};
+		// Weights `1, 2, 4` reach `[0, 7]`.
+		let terms = [lit(1, 1), lit(2, 2), lit(4, 3)];
+
+		assert_eq!(
+			bool_shape(LessEq, -1, &terms),
+			Some((BoolShape::Unsatisfiable, 0))
+		);
+		assert_eq!(
+			bool_shape(LessEq, 0, &terms),
+			Some((BoolShape::AllFalse, 0))
+		);
+		assert_eq!(bool_shape(LessEq, 7, &terms), Some((BoolShape::Trivial, 0)));
+		assert_eq!(bool_shape(Equal, 7, &terms), Some((BoolShape::AllTrue, 0)));
+		assert_eq!(bool_shape(Equal, 0, &terms), Some((BoolShape::AllFalse, 0)));
+		assert_eq!(
+			bool_shape(Equal, 8, &terms),
+			Some((BoolShape::Unsatisfiable, 0))
+		);
+		// Everything between the ends weighs its literals.
+		assert_eq!(
+			bool_shape(LessEq, 3, &terms),
+			Some((BoolShape::PseudoBoolean, 0))
+		);
+		assert_eq!(
+			bool_shape(Equal, 3, &terms),
+			Some((BoolShape::PseudoBoolean, 0))
+		);
 	}
 
 	#[test]

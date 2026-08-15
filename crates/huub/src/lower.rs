@@ -806,9 +806,17 @@ impl LowererComplete<&mut Model> {
 
 		// Create constraint data structures within the solver
 		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail);
-		for c in model.constraints.iter().flatten() {
-			c.to_solver(&mut ctx)?;
-		}
+		let lowered = model
+			.constraints
+			.iter()
+			.flatten()
+			.try_for_each(|c| c.to_solver(&mut ctx));
+		// Instrumentation; delete with
+		// [`census`](crate::constraints::int_linear::census). Run before the
+		// error is propagated, so an unsatisfiable model still leaves a complete
+		// census behind.
+		crate::constraints::int_linear::census::flush();
+		lowered?;
 
 		Ok((slv, map))
 	}
