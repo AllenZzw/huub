@@ -3,14 +3,10 @@
 //! constraint enforce a condition on the sum of (linear transformations of)
 //! integer decision variables.
 
-use std::{any::TypeId, num::NonZero};
+use std::any::TypeId;
 
 use itertools::{Either, Itertools};
-use pindakaas::{
-	Lit as RawLit, Unsatisfiable,
-	bool_linear::{BoolLinAggregator, BoolLinExp, BoolLinVariant, BoolLinear},
-	propositional_logic::Formula,
-};
+use pindakaas::propositional_logic::Formula;
 
 use crate::{
 	DeepClone, IntVal,
@@ -32,11 +28,7 @@ use crate::{
 	},
 	lower::{LoweringContext, LoweringError},
 	model::{self, expressions::proposition::PropositionConstraint},
-	solver::{
-		self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel,
-		view::integer::IntView,
-	},
-	views::LinearBoolView,
+	solver::{self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel},
 };
 
 /// A type with twice the bit width of [`IntVal`], allowing for large
@@ -224,46 +216,6 @@ impl<OF: OverflowMode> IntLinear<OF> {
 				..self
 			},
 		})
-	}
-
-	/// Try to convert the integer linear constraint into a [`BoolLinear`]
-	/// constraint, where the given terms are the [`IntView`] representations of
-	/// the [`IntDecision`] terms in `self`.
-	///
-	/// This only succeeds if the linear constraint is not implied, all terms
-	/// are [`BoolLinView`]s, and the comparator is not
-	/// [`LinOperator::NotEqual`].
-	fn try_bool_lin(&self, terms: &[solver::View<IntVal>]) -> Option<BoolLinear> {
-		if self.reif.is_some() || self.comparator == LinComparator::NotEqual {
-			return None;
-		}
-
-		let mut offset = OF::Accumulator::from(0);
-		let terms: Vec<(RawLit, IntVal)> = terms
-			.iter()
-			.map(|&v| {
-				if let IntView::Bool(lin) = v.0 {
-					offset += lin.offset.into();
-					Ok((lin.var.0, lin.scale.into()))
-				} else {
-					Err(())
-				}
-			})
-			.collect::<Result<_, ()>>()
-			.ok()?;
-		let rhs = (self.rhs - offset).try_into().ok()?;
-
-		let bool_lin = BoolLinExp::from_terms(&terms);
-		let bool_lin = BoolLinear::new(
-			bool_lin,
-			match self.comparator {
-				LinComparator::Equal => pindakaas::bool_linear::Comparator::Equal,
-				LinComparator::LessEq => pindakaas::bool_linear::Comparator::LessEq,
-				LinComparator::NotEqual => unreachable!(),
-			},
-			rhs,
-		);
-		Some(bool_lin)
 	}
 }
 
@@ -594,43 +546,11 @@ where
 		});
 		let full_reif = matches!(self.reif, Some(ReifiedBy(_)));
 
-		// Detect Pseudo-Boolean constraints, and simplify them if possible.
-		let (terms, operator, rhs) = if let Some(bool_lin) = self.try_bool_lin(&terms) {
-			let map_cmp = |cmp| match cmp {
-				pindakaas::bool_linear::Comparator::Equal => LinComparator::Equal,
-				pindakaas::bool_linear::Comparator::LessEq => LinComparator::LessEq,
-				pindakaas::bool_linear::Comparator::GreaterEq => unreachable!(),
-			};
-
-			let (op, lin) = match BoolLinAggregator::default().aggregate(slv, &bool_lin) {
-				Err(Unsatisfiable) => return Err(slv.error.take().unwrap()),
-				Ok(BoolLinVariant::Cardinality(card)) => (map_cmp(card.comparator()), card.into()),
-				Ok(BoolLinVariant::CardinalityOne(card))
-					if card.comparator() == pindakaas::bool_linear::Comparator::Equal =>
-				{
-					slv.add_clause(card.iter_lits().map(Decision))?;
-					(LinComparator::LessEq, card.into())
-				}
-				Ok(BoolLinVariant::CardinalityOne(card)) => (LinComparator::LessEq, card.into()),
-				Ok(BoolLinVariant::Linear(lin)) => (map_cmp(lin.comparator()), lin),
-				Ok(BoolLinVariant::Trivial) => return Ok(()),
-			};
-			(
-				lin.iter_terms()
-					.map(|(lit, coeff)| {
-						LinearBoolView::new(NonZero::new(coeff).unwrap(), 0, Decision(lit)).into()
-					})
-					.collect_vec(),
-				op,
-				lin.rhs().into(),
-			)
-		} else {
-			(terms, self.comparator, self.rhs)
-		};
+		let rhs = self.rhs;
 
 		let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
 
-		match (operator, r) {
+		match (self.comparator, r) {
 			(LinComparator::Equal, None) => {
 				// coeffs * vars >= c <=> -coeffs * vars <= -c
 				IntLinearLessEqBounds::post(slv, negate_terms(&terms), -rhs);
