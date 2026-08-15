@@ -398,6 +398,30 @@ fn bool_shape(
 	})
 }
 
+/// The weighted literals of an all-Boolean constraint, in the order of its
+/// terms, and `rhs` with their offsets folded into it.
+///
+/// A weighted shape is the one case [`bool_shape`] classifies without naming a
+/// bound, because no count names one, so the weights and the fold of the
+/// offsets that it performed have to be taken from the terms again here.
+fn bool_weights(
+	terms: &[solver::View<IntVal>],
+	rhs: DoubleIntVal,
+) -> (Vec<(solver::View<bool>, DoubleIntVal)>, DoubleIntVal) {
+	let mut offset = 0;
+	let weighted = terms
+		.iter()
+		.map(|v| match v.0 {
+			IntView::Bool(bv) => {
+				offset += DoubleIntVal::from(bv.offset);
+				(bv.var.into(), DoubleIntVal::from(bv.scale.get()))
+			}
+			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
+		})
+		.collect();
+	(weighted, rhs - offset)
+}
+
 /// The greatest common divisor of two values, computed using the Euclidean
 /// algorithm.
 ///
@@ -1269,7 +1293,27 @@ where
 						}
 					}
 				}
-				BoolShape::PseudoBoolean => census::record(slv, self, &terms, "bool-pseudoboolean"),
+				BoolShape::PseudoBoolean => {
+					census::record(slv, self, &terms, "bool-pseudoboolean");
+					// A disequality is neither an upper bound nor a pair of
+					// them, so the totalizer cannot state it, and it keeps
+					// falling through. The census records none of those.
+					if slv.encode_level() >= EncodeLevel::PseudoBoolean
+						&& let Some(fwd) = reif.forward()
+						&& self.comparator != LinComparator::NotEqual
+					{
+						let (weighted, bound) = bool_weights(&terms, rhs.into());
+						// An equality bounds the weight the literals leave
+						// behind as well, which is the same shape over the
+						// negations.
+						if self.comparator == LinComparator::Equal {
+							let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
+							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
+							encode::at_most_weighted(slv, &rest, total - bound, fwd)?;
+						}
+						return encode::at_most_weighted(slv, &weighted, bound, fwd);
+					}
+				}
 			};
 		} else if let [t0, t1] = terms.as_slice()
 			&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
@@ -2872,6 +2916,209 @@ mod tests {
 	/// A scale that the right-hand side is not a multiple of settles the
 	/// constraint without a count, which the encoding must state rather than
 	/// leave to a propagator.
+	#[test]
+	fn test_encode_pseudo_boolean_eq() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).eq(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, true
+    true, true, false"#]],
+		);
+	}
+
+	/// The totalizer costs auxiliary decisions, so a level below its own must
+	/// leave the shape to its propagators.
+	#[test]
+	fn test_encode_pseudo_boolean_falls_through_below_its_level() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).le(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_pseudo_boolean_le() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).le(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
+	}
+
+	/// Weights whose sums run well past the bound, so that the values a node
+	/// folds onto the least forbidden one are the bulk of them.
+	#[test]
+	fn test_encode_pseudo_boolean_le_clamped() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 3 + b * 5 + c * 7 + d * 2)
+			.le(8)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, true, false, false
+    false, true, false, true
+    true, false, false, false
+    true, false, false, true
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_pseudo_boolean_le_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3)
+			.le(3)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, false, true
+    true, true, true, false"#]],
+		);
+	}
+
+	/// A single weight past the bound, which the tree has to fold onto the
+	/// least forbidden sum where it stands rather than only where two sums
+	/// meet. The constraint is reified because model propagation fixes such a
+	/// literal false outright when it is not.
+	#[test]
+	fn test_encode_pseudo_boolean_le_weight_past_bound() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 100 + c * 2)
+			.le(5)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, false, true, true
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// A weighted disequality is neither an upper bound nor a pair of them, so
+	/// it must keep falling through to its propagators.
+	#[test]
+	fn test_encode_pseudo_boolean_ne_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).ne(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, true"#]],
+		);
+	}
+
+	/// A fully reified weighted sum asks for the converse direction, which the
+	/// totalizer does not state, so it must keep falling through to its
+	/// propagators.
+	#[test]
+	fn test_encode_pseudo_boolean_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3)
+			.le(3)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false, true
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, true
+    true, true, true, false"#]],
+		);
+	}
+
 	#[test]
 	fn test_encode_unsatisfiable_reified() {
 		let mut prb = Model::default();

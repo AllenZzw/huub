@@ -6,9 +6,12 @@
 //!
 //! [`bool_shape`]: super::bool_shape
 
+use std::collections::BTreeSet;
+
 use itertools::Itertools;
 
 use crate::{
+	constraints::int_linear::DoubleIntVal,
 	lower::{LoweringContext, LoweringError},
 	solver::{self, BoolView},
 };
@@ -105,6 +108,36 @@ pub(crate) fn at_most_one(
 		slv.add_clause(reif.clause([!lit, !below]))?;
 	}
 	slv.add_clause(reif.clause([!lits[lits.len() - 1], !ladder[ladder.len() - 1]]))
+}
+
+/// Encode that the weighted literals in `terms` sum to at most `bound`, using a
+/// generalized totalizer.
+///
+/// Each node of a binary tree over the terms carries one decision per sum its
+/// own literals can reach, raised by whichever pair of sums below it reaches
+/// that sum. Every sum at or past the least forbidden one is the same news, so
+/// they are folded onto that one value, and refusing it is the constraint.
+///
+/// As in [`at_most_k`], only the forward direction is stated and only the
+/// refusal is conditional on the reification.
+///
+/// A node carries at most one decision per reachable sum, and its clauses
+/// number the product of its two children's, so this grows with the bound as
+/// well as with the number of terms. Over the 45 instances of the MiniZinc
+/// Challenge pool that carry the shape, the largest constraint takes about ten
+/// million clauses.
+pub(crate) fn at_most_weighted(
+	slv: &mut LoweringContext<'_>,
+	terms: &[(solver::View<bool>, DoubleIntVal)],
+	bound: DoubleIntVal,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	let sums = totalized(slv, terms, bound + 1)?;
+	match sums.binary_search_by_key(&(bound + 1), |&(sum, _)| sum) {
+		Ok(i) => slv.add_clause(reif.clause([!sums[i].1])),
+		// The terms cannot reach past the bound, so it forbids nothing.
+		Err(_) => Ok(()),
+	}
 }
 
 /// The greater and the lesser of two literals, as a pair of decisions that the
@@ -242,6 +275,55 @@ fn sorted(
 	let mut out = merged(slv, &left, &right)?;
 	out.truncate(limit);
 	Ok(out)
+}
+
+/// The sums a run of weighted literals can reach, each with the decision that
+/// reaching it raises, and each at or past `over` folded onto `over` itself.
+///
+/// A sum is reachable either by one side of the run alone or by one from each
+/// side, which is what the three groups of clauses say. Read the other way,
+/// they say that the sum the literals do reach raises its own decision, which
+/// is the only direction a bound on the run needs.
+fn totalized(
+	slv: &mut LoweringContext<'_>,
+	terms: &[(solver::View<bool>, DoubleIntVal)],
+	over: DoubleIntVal,
+) -> Result<Vec<(DoubleIntVal, solver::View<bool>)>, LoweringError> {
+	if terms.len() < 2 {
+		return Ok(terms
+			.iter()
+			.map(|&(lit, weight)| (weight.min(over), lit))
+			.collect());
+	}
+	let (left, right) = terms.split_at(terms.len() / 2);
+	let left = totalized(slv, left, over)?;
+	let right = totalized(slv, right, over)?;
+	let values: BTreeSet<DoubleIntVal> = left
+		.iter()
+		.chain(&right)
+		.map(|&(sum, _)| sum)
+		.chain(
+			left.iter()
+				.flat_map(|&(a, _)| right.iter().map(move |&(b, _)| (a + b).min(over))),
+		)
+		.collect();
+	let decisions = slv.new_bool_decisions(values.len());
+	let sums: Vec<_> = values.into_iter().zip(decisions).collect();
+	let at = |sum: DoubleIntVal| {
+		let i = sums
+			.binary_search_by_key(&sum, |&(v, _)| v)
+			.expect("a sum a side reaches is a sum the whole run reaches");
+		sums[i].1
+	};
+	for &(sum, lit) in left.iter().chain(&right) {
+		slv.add_clause([!lit, at(sum)])?;
+	}
+	for &(a, la) in &left {
+		for &(b, lb) in &right {
+			slv.add_clause([!la, !lb, at((a + b).min(over))])?;
+		}
+	}
+	Ok(sums)
 }
 
 /// Encode that `a` and `b` take the same value.
