@@ -186,6 +186,30 @@ pub(crate) enum Reification {
 	ReifiedBy(model::View<bool>),
 }
 
+/// The decision beneath a linear term, as the term reads it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TermPart {
+	/// The greatest value the decision takes.
+	max: IntVal,
+	/// The least value the decision takes.
+	min: IntVal,
+	/// The constant the term adds to the scaled decision.
+	offset: IntVal,
+	/// The coefficient the term multiplies the decision by.
+	scale: IntVal,
+}
+
+/// The solutions of a two-term linear equality whose terms' domains admit at
+/// most one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UniqueSolution {
+	/// The one assignment that satisfies the equality, as the values the terms
+	/// take, in the order the terms are given.
+	Assignment([IntVal; 2]),
+	/// No assignment of the terms satisfies the equality.
+	Unsatisfiable,
+}
+
 /// Whether the solutions of `s₁·x₁ + s₂·x₂ = c` that lie in decision spans of
 /// `span₁` and `span₂` number at most one.
 ///
@@ -201,6 +225,27 @@ fn admits_one_solution(s1: IntVal, span1: IntVal, s2: IntVal, span2: IntVal) -> 
 		return false;
 	};
 	span1 < s2.abs() / g || span2 < s1.abs() / g
+}
+
+/// The greatest common divisor of two values together with the Bézout
+/// coefficient of the first, computed using the extended Euclidean algorithm.
+///
+/// Returns `(g, u)` such that `a·u ≡ g (mod b)`, with `g` non-negative. The
+/// coefficient is bounded by `|b| / 2g`, so double-width arithmetic over
+/// [`IntVal`] coefficients cannot overflow here.
+fn bezout(a: DoubleIntVal, b: DoubleIntVal) -> (DoubleIntVal, DoubleIntVal) {
+	let (mut old_r, mut r) = (a, b);
+	let (mut old_u, mut u) = (1, 0);
+	while r != 0 {
+		let q = old_r.div_euclid(r);
+		(old_r, r) = (r, old_r - q * r);
+		(old_u, u) = (u, old_u - q * u);
+	}
+	if old_r < 0 {
+		(-old_r, -old_u)
+	} else {
+		(old_r, old_u)
+	}
 }
 
 /// Classify an all-Boolean integer linear constraint by the shape of its terms.
@@ -383,19 +428,29 @@ fn normalize_rhs(
 	NormalizedRhs::Value(value.div_euclid(divisor))
 }
 
-/// The coefficient a term carries and the span of the decision beneath it, or
-/// [`None`] when the term is a constant.
-fn term_part(slv: &LoweringContext<'_>, t: &solver::View<IntVal>) -> Option<(IntVal, IntVal)> {
+/// The decision beneath a term, as the term reads it, or [`None`] when the term
+/// is a constant.
+fn term_part(slv: &LoweringContext<'_>, t: &solver::View<IntVal>) -> Option<TermPart> {
 	match t.0 {
 		IntView::Const(_) => None,
 		// A Boolean term is `s·b + o` over a two-valued decision, so it takes part
 		// on the same footing as an integer one. Its span is always one, which is
 		// what makes the uniqueness test free whenever the other coefficient
 		// exceeds one.
-		IntView::Bool(v) => Some((v.scale.get(), 1)),
+		IntView::Bool(v) => Some(TermPart {
+			max: 1,
+			min: 0,
+			offset: v.offset,
+			scale: v.scale.get(),
+		}),
 		IntView::Linear(v) => {
-			let (lb, ub) = v.var.bounds(slv);
-			Some((v.scale.get(), ub.saturating_sub(lb)))
+			let (min, max) = v.var.bounds(slv);
+			Some(TermPart {
+				max,
+				min,
+				offset: v.offset,
+				scale: v.scale.get(),
+			})
 		}
 	}
 }
@@ -409,16 +464,87 @@ fn term_scale(t: &solver::View<IntVal>) -> Option<IntVal> {
 	}
 }
 
+/// The assignment satisfying `t₀ + t₁ = rhs` when the bounds of the two terms
+/// admit at most one, judged from the bounds alone.
+///
+/// Returns [`None`] when uniqueness cannot be established, which is the case
+/// the caller must leave to the propagators: a conjunction of equality literals
+/// would then exclude solutions rather than restate them.
+fn unique_assignment(p0: TermPart, p1: TermPart, rhs: DoubleIntVal) -> Option<UniqueSolution> {
+	if !admits_one_solution(p0.scale, p0.span(), p1.scale, p1.span()) {
+		return None;
+	}
+
+	// Whichever decision's span is narrower than the step its solutions take
+	// carries at most one candidate, so solving for that one and deriving the
+	// other is what makes the answer unique. Leading with the other decision
+	// would leave several candidates to choose between.
+	let (g, _) = bezout(p0.scale.into(), p1.scale.into());
+	let swapped = DoubleIntVal::from(p0.span()) >= DoubleIntVal::from(p1.scale).abs() / g;
+	let (narrow, wide) = if swapped { (p1, p0) } else { (p0, p1) };
+
+	let c = rhs
+		.checked_sub(narrow.offset.into())?
+		.checked_sub(wide.offset.into())?;
+	let (g, u) = bezout(narrow.scale.into(), wide.scale.into());
+	// The sum only takes multiples of the common divisor of the coefficients.
+	if c % g != 0 {
+		return Some(UniqueSolution::Unsatisfiable);
+	}
+	let step = DoubleIntVal::from(wide.scale).abs() / g;
+	// `u·(c/g)` solves the equality for the narrow decision, but neither factor
+	// is bounded by the step, so both are reduced before they are multiplied.
+	let base = (u.rem_euclid(step) * (c / g).rem_euclid(step)).rem_euclid(step);
+	let min = DoubleIntVal::from(narrow.min);
+	let val = min + (base - min).rem_euclid(step);
+	if val > narrow.max.into() {
+		return Some(UniqueSolution::Unsatisfiable);
+	}
+	let rest = c.checked_sub(DoubleIntVal::from(narrow.scale) * val)?;
+	let wide_scale = DoubleIntVal::from(wide.scale);
+	debug_assert_eq!(rest % wide_scale, 0, "the step divides the remainder");
+	let wide_val = rest / wide_scale;
+	if !(DoubleIntVal::from(wide.min)..=wide.max.into()).contains(&wide_val) {
+		return Some(UniqueSolution::Unsatisfiable);
+	}
+
+	// The caller asks for equality literals on the terms, so the values are the
+	// decisions' read back through each term's own scale and offset.
+	let (n, w) = (narrow.value(val)?, wide.value(wide_val)?);
+	Some(UniqueSolution::Assignment(if swapped {
+		[w, n]
+	} else {
+		[n, w]
+	}))
+}
+
 /// Whether the domains of a two-term constraint admit at most one assignment
 /// satisfying the corresponding equality.
-fn unique_two_term_solution(slv: &LoweringContext<'_>, terms: &[solver::View<IntVal>]) -> bool {
+fn unique_two_term_solution(
+	slv: &LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	cmp: LinComparator,
+	rhs: DoubleIntVal,
+) -> Option<UniqueSolution> {
+	if cmp == LinComparator::LessEq {
+		return None;
+	}
 	let [t0, t1] = terms else {
-		return false;
+		return None;
 	};
-	let (Some((s1, span1)), Some((s2, span2))) = (term_part(slv, t0), term_part(slv, t1)) else {
-		return false;
+	let (Some(p0), Some(p1)) = (term_part(slv, t0), term_part(slv, t1)) else {
+		return None;
 	};
-	admits_one_solution(s1, span1, s2, span2)
+	match unique_assignment(p0, p1, rhs)? {
+		// A value the decision no longer admits leaves the equality with no
+		// solution at all, which the bounds alone cannot see.
+		UniqueSolution::Assignment(vals)
+			if !t0.in_domain(slv, vals[0]) || !t1.in_domain(slv, vals[1]) =>
+		{
+			Some(UniqueSolution::Unsatisfiable)
+		}
+		solution => Some(solution),
+	}
 }
 
 impl<E> Constraint<E> for IntEq
@@ -966,16 +1092,70 @@ where
 
 		// The shape of the constraint, asked for in the order that an encoding
 		// would have to be chosen in, so that each arm is the place its encoding
-		// will hang off. Every constraint takes exactly one arm, and the tests
-		// are read-only, so today they all fall through to the same propagators.
-
-		if self.comparator != LinComparator::LessEq && unique_two_term_solution(slv, &terms) {
+		// will hang off. Every constraint takes exactly one arm; the arms that
+		// carry no encoding yet fall through to the propagators below.
+		if let Some(solution) = unique_two_term_solution(slv, &terms, self.comparator, rhs.into()) {
 			// The domains admit at most one solution, so the constraint states a
-			// conjunction of two equality literals rather than a sum.
-			match self.comparator {
-				LinComparator::Equal => census::record(slv, self, &terms, "unique-eq"),
-				_ => census::record(slv, self, &terms, "unique-ne"),
-			}
+			// conjunction of two equality literals rather than a sum, and a handful
+			// of clauses says all of it.
+			let assignment = match solution {
+				UniqueSolution::Assignment(vals) => Some([
+					terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
+					terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
+				]),
+				UniqueSolution::Unsatisfiable => None,
+			};
+			return if self.comparator == LinComparator::Equal {
+				census::record(slv, self, &terms, "unique-eq");
+				match (assignment, r) {
+					(Some([e0, e1]), None) => {
+						slv.add_clause([e0])?;
+						slv.add_clause([e1])
+					}
+					(Some([e0, e1]), Some(r)) => {
+						slv.add_clause([!r, e0])?;
+						slv.add_clause([!r, e1])?;
+						// The conjunction is the whole constraint, so it implies the
+						// reification as well as following from it. This is the one
+						// shape whose converse costs a single clause.
+						if full_reif {
+							slv.add_clause([!e0, !e1, r])
+						} else {
+							Ok(())
+						}
+					}
+					// No assignment satisfies the equality, so it cannot hold.
+					(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
+					(None, Some(r)) => slv.add_clause([!r]),
+				}
+			} else if self.comparator == LinComparator::NotEqual {
+				census::record(slv, self, &terms, "unique-ne");
+				match (assignment, r) {
+					// The disequality forbids exactly that one assignment.
+					(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
+					(Some([e0, e1]), Some(r)) => {
+						slv.add_clause([!r, !e0, !e1])?;
+						if full_reif {
+							slv.add_clause([r, e0])?;
+							slv.add_clause([r, e1])
+						} else {
+							Ok(())
+						}
+					}
+					// The assignment the disequality forbids does not exist, so the
+					// constraint holds however the terms are assigned.
+					(None, None) => Ok(()),
+					(None, Some(r)) => {
+						if full_reif {
+							slv.add_clause([r])
+						} else {
+							Ok(())
+						}
+					}
+				}
+			} else {
+				unreachable!("a unique solution is only sought for `=` and `!=`")
+			};
 		} else if let Some((shape, _)) = bool_shape(self.comparator, rhs.into(), &terms) {
 			// Every term ranges over at most two values, so the constraint counts
 			// or weighs literals.
@@ -1525,6 +1705,24 @@ where
 	}
 }
 
+impl TermPart {
+	/// The number of values between the decision's bounds, less one.
+	///
+	/// Saturating, because an unbounded decision spans more than [`IntVal`] can
+	/// hold and every caller only reads this as "wide".
+	fn span(&self) -> IntVal {
+		self.max.saturating_sub(self.min)
+	}
+
+	/// The value the term takes when its decision takes the given one, or
+	/// [`None`] when that lies outside [`IntVal`].
+	fn value(&self, decision: DoubleIntVal) -> Option<IntVal> {
+		(DoubleIntVal::from(self.scale) * decision + DoubleIntVal::from(self.offset))
+			.try_into()
+			.ok()
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::num::{NonZero, NonZeroI32};
@@ -1537,9 +1735,10 @@ mod tests {
 		IntVal,
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator,
-			NormalizedRhs, admits_one_solution, bool_shape, gcd, normalize_rhs,
+			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape, gcd,
+			normalize_rhs, unique_assignment,
 		},
-		model::{Model, view::View},
+		model::{Model, deserialize::AnyView as ModelView, view::View},
 		solver::{self, Decision, LiteralStrategy, Solver, view::integer::IntView},
 		views::LinearBoolView,
 	};
@@ -1581,6 +1780,20 @@ mod tests {
 		// Narrowing one span far enough does make it unique, since `y` then steps
 		// further than its domain reaches.
 		assert!(admits_one_solution(6, 2, 4, 2));
+	}
+
+	#[test]
+	fn test_bezout() {
+		let cases: [(DoubleIntVal, DoubleIntVal); 7] =
+			[(1, 3), (3, 1), (6, 4), (-6, 4), (6, -4), (7, 13), (5, 5)];
+		for (a, b) in cases {
+			let (g, u) = bezout(a, b);
+			assert!(g > 0);
+			assert_eq!(a % g, 0);
+			assert_eq!(b % g, 0);
+			// The defining property, and the only one the caller relies on.
+			assert_eq!((a * u - g).rem_euclid(b.abs()), 0, "a={a} b={b}");
+		}
 	}
 
 	#[test]
@@ -2107,6 +2320,208 @@ mod tests {
 		true, 2, 1, 2
 		true, 2, 2, 1
 		true, 2, 2, 2"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_assignment() {
+		let part = |scale, offset, min, max| TermPart {
+			max,
+			min,
+			offset,
+			scale,
+		};
+		// `x + 3·y = 7` over `x ∈ 0..=2`, `y ∈ 0..=5`. `x` steps by three and
+		// spans two, so at most one solution fits, and `(1, 2)` is it.
+		let (x, y) = (part(1, 0, 0, 2), part(3, 0, 0, 5));
+		assert_eq!(
+			unique_assignment(x, y, 7),
+			Some(UniqueSolution::Assignment([1, 6]))
+		);
+		// The order of the terms is the order of the answer.
+		assert_eq!(
+			unique_assignment(y, x, 7),
+			Some(UniqueSolution::Assignment([6, 1]))
+		);
+		// Uniqueness is established through `y` here rather than `x`, so the
+		// narrow decision is the second one.
+		let wide = part(1, 0, 0, 100);
+		assert_eq!(
+			unique_assignment(wide, part(101, 0, 0, 5), 250),
+			Some(UniqueSolution::Assignment([48, 202]))
+		);
+		// A right-hand side no assignment reaches.
+		assert_eq!(
+			unique_assignment(part(1, 0, 0, 1), y, 8),
+			Some(UniqueSolution::Unsatisfiable)
+		);
+		// The sum steps by two, so an odd right-hand side is out of reach even
+		// though it lies between the bounds.
+		assert_eq!(
+			unique_assignment(part(2, 0, 0, 1), part(4, 0, 0, 5), 7),
+			Some(UniqueSolution::Unsatisfiable)
+		);
+		// Offsets shift the values the terms take without moving the lattice.
+		assert_eq!(
+			unique_assignment(part(1, 10, 0, 2), part(3, -4, 0, 5), 13),
+			Some(UniqueSolution::Assignment([11, 2]))
+		);
+		// Two unit coefficients over wide domains admit many solutions, which
+		// the caller must leave to the propagators.
+		assert_eq!(unique_assignment(wide, wide, 50), None);
+		// Scaling the whole constraint does not make it unique: `6x + 4y = 12`
+		// over `0..=3` has both `(0, 3)` and `(2, 0)`.
+		assert_eq!(
+			unique_assignment(part(6, 0, 0, 3), part(4, 0, 0, 3), 12),
+			None
+		);
+	}
+
+	#[test]
+	fn test_unique_eq_encoding() {
+		// `x + 3·y = 7` has the single solution `(1, 2)`, which the encoding
+		// must state without excluding or admitting anything else.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=2);
+		let y = prb.new_int_decision(0..=5);
+		prb.linear(x + y * 3).eq(7).post().unwrap();
+		prb.expect_solutions(&[x, y], expect![[r#"1, 2"#]]);
+	}
+
+	#[test]
+	fn test_unique_eq_encoding_no_solution() {
+		// No assignment reaches eight. An unreified two-term equality never gets
+		// as far as lowering to say so: uniqueness needs the span to be narrower
+		// than the step, and a window that narrow holds at most one multiple of
+		// the step, so bounds propagation refutes exactly the same constraints
+		// the lattice does. The branch in `to_solver` guards the paths where
+		// view extraction introduces the coefficients afterwards.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=1);
+		let y = prb.new_int_decision(0..=5);
+		assert!(prb.linear(x + y * 3).eq(8).post().is_err());
+	}
+
+	#[test]
+	fn test_unique_eq_encoding_reified() {
+		// The reification must be true exactly on the one solution, and must
+		// leave the terms otherwise unconstrained.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=2);
+		let y = prb.new_int_decision(0..=2);
+		let r = prb.new_bool_decision();
+		prb.linear(x + y * 3).eq(7).reified_by(r).post().unwrap();
+		prb.expect_solutions(
+			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			expect![[r#"
+    0, 0, false
+    0, 1, false
+    0, 2, false
+    1, 0, false
+    1, 1, false
+    1, 2, true
+    2, 0, false
+    2, 1, false
+    2, 2, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_eq_encoding_reified_no_solution() {
+		// With no solution the reification is false, and the terms stay free.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=1);
+		let y = prb.new_int_decision(0..=1);
+		let r = prb.new_bool_decision();
+		prb.linear(x + y * 3).eq(8).reified_by(r).post().unwrap();
+		prb.expect_solutions(
+			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			expect![[r#"
+    0, 0, false
+    0, 1, false
+    1, 0, false
+    1, 1, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_ne_encoding() {
+		// The disequality forbids the one assignment the equality admits.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=2);
+		let y = prb.new_int_decision(0..=2);
+		prb.linear(x + y * 3).ne(7).post().unwrap();
+		prb.expect_solutions(
+			&[x, y],
+			expect![[r#"
+    0, 0
+    0, 1
+    0, 2
+    1, 0
+    1, 1
+    2, 0
+    2, 1
+    2, 2"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_ne_encoding_no_solution() {
+		// The assignment the disequality forbids does not exist, so every
+		// assignment satisfies it.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=1);
+		let y = prb.new_int_decision(0..=1);
+		prb.linear(x + y * 3).ne(8).post().unwrap();
+		prb.expect_solutions(
+			&[x, y],
+			expect![[r#"
+    0, 0
+    0, 1
+    1, 0
+    1, 1"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_ne_encoding_reified() {
+		// `r <-> (x + 3y != 7)` is the equality's reification with the literal
+		// flipped, so `r` is false exactly on `(1, 2)`.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=2);
+		let y = prb.new_int_decision(0..=2);
+		let r = prb.new_bool_decision();
+		prb.linear(x + y * 3).ne(7).reified_by(r).post().unwrap();
+		prb.expect_solutions(
+			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			expect![[r#"
+    0, 0, true
+    0, 1, true
+    0, 2, true
+    1, 0, true
+    1, 1, true
+    1, 2, false
+    2, 0, true
+    2, 1, true
+    2, 2, true"#]],
+		);
+	}
+
+	#[test]
+	fn test_unique_two_terms_not_unique() {
+		// Two unit coefficients admit many solutions, so this must fall through
+		// to the propagators rather than be stated as a conjunction.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=3);
+		let y = prb.new_int_decision(0..=3);
+		prb.linear(x + y).eq(3).post().unwrap();
+		prb.expect_solutions(
+			&[x, y],
+			expect![[r#"
+    0, 3
+    1, 2
+    2, 1
+    3, 0"#]],
 		);
 	}
 }
