@@ -3,7 +3,7 @@
 //! constraint enforce a condition on the sum of (linear transformations of)
 //! integer decision variables.
 
-use std::any::TypeId;
+use std::{any::TypeId, num::NonZero};
 
 use itertools::{Either, Itertools};
 use pindakaas::propositional_logic::Formula;
@@ -28,7 +28,11 @@ use crate::{
 	},
 	lower::{LoweringContext, LoweringError},
 	model::{self, expressions::proposition::PropositionConstraint},
-	solver::{self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel},
+	solver::{
+		self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel,
+		view::integer::IntView,
+	},
+	views::{LinearBoolView, LinearView},
 };
 
 /// A type with twice the bit width of [`IntVal`], allowing for large
@@ -115,6 +119,29 @@ pub(crate) enum LinComparator {
 	NotEqual,
 }
 
+/// The result of normalizing the terms of an [`IntLinear`] constraint.
+enum Normalization<OF: OverflowMode> {
+	/// No assignment of the terms can satisfy the constraint.
+	Inconsistent,
+	/// The terms, whose offsets have been folded into the right-hand side value
+	/// and whose coefficients have been divided by their greatest common
+	/// divisor, together with that value.
+	Normalized(Vec<solver::View<IntVal>>, OF::Accumulator),
+	/// Every assignment of the terms satisfies the constraint.
+	Tautology,
+}
+
+/// The result of normalizing the right-hand side value of a linear constraint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NormalizedRhs {
+	/// No assignment of the terms can satisfy the constraint.
+	Inconsistent,
+	/// Every assignment of the terms satisfies the constraint.
+	Tautology,
+	/// The value that the divided terms are compared against.
+	Value(DoubleIntVal),
+}
+
 /// Reification possibilities for a linear constraint.
 #[derive(Clone, Copy, Debug, DeepClone, Eq, Hash, PartialEq)]
 pub(crate) enum Reification {
@@ -122,6 +149,52 @@ pub(crate) enum Reification {
 	ImpliedBy(model::View<bool>),
 	/// The constraint is reified by the given [`BoolDecision`].
 	ReifiedBy(model::View<bool>),
+}
+
+/// The greatest common divisor of two values, computed using the Euclidean
+/// algorithm.
+///
+/// The arguments are magnitudes, and `gcd(0, v)` is `v`, so the function can be
+/// folded over a sequence of coefficients starting from zero.
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+	while b != 0 {
+		(a, b) = (b, a % b);
+	}
+	a
+}
+
+/// Fold the total offset of a linear constraint's terms into its right-hand
+/// side value, and divide the result by the common divisor of its coefficients.
+///
+/// Once the offsets are gone the sum of the terms only ever takes multiples of
+/// the divisor, which decides two of the three comparators outright when the
+/// divisor does not divide the value: the equality cannot hold, and the
+/// disequality cannot fail. Bounds propagation sees neither, because it only
+/// compares the value against the interval that the terms span.
+fn normalize_rhs(
+	rhs: DoubleIntVal,
+	offset: DoubleIntVal,
+	divisor: IntVal,
+	comparator: LinComparator,
+) -> NormalizedRhs {
+	let value = rhs - offset;
+	if divisor <= 1 {
+		return NormalizedRhs::Value(value);
+	}
+	let divisor = DoubleIntVal::from(divisor);
+	if value.rem_euclid(divisor) != 0 {
+		match comparator {
+			LinComparator::Equal => return NormalizedRhs::Inconsistent,
+			LinComparator::NotEqual => return NormalizedRhs::Tautology,
+			// Rounding towards negative infinity is what `<=` needs, since
+			// `g·k <= c` exactly when `k <= ⌊c/g⌋`. Matched exhaustively rather
+			// than through a wildcard, because a comparator that rounded the
+			// other way would need the ceiling and should not reach this
+			// silently.
+			LinComparator::LessEq => {}
+		}
+	}
+	NormalizedRhs::Value(value.div_euclid(divisor))
 }
 
 impl<E> Constraint<E> for IntEq
@@ -216,6 +289,108 @@ impl<OF: OverflowMode> IntLinear<OF> {
 				..self
 			},
 		})
+	}
+
+	/// Move the constant part of every term into the right-hand side value, and
+	/// divide the coefficients that remain by their greatest common divisor.
+	///
+	/// The coefficients that reach lowering are not the ones that
+	/// simplification normalized. A two-valued decision becomes a scaled
+	/// Boolean view, and unification can turn an integer decision into a
+	/// scaled view of another decision, so view extraction manufactures offsets
+	/// and common divisors that the model never saw. Anything that reasons
+	/// about coefficients therefore has to establish the invariant here rather
+	/// than rely on simplification.
+	///
+	/// Bounds propagation is indifferent to the offsets, since one shifts a
+	/// view's bounds consistently, but everything that compares or groups terms
+	/// depends on them being gone: two views over the same decision only look
+	/// alike once their constant parts have been accounted for.
+	fn normalize(
+		&self,
+		slv: &LoweringContext<'_>,
+		terms: Vec<solver::View<IntVal>>,
+	) -> Normalization<OF> {
+		let term_offset = |t: &solver::View<IntVal>| match t.0 {
+			IntView::Const(val) => val,
+			IntView::Linear(lin) => lin.offset,
+			IntView::Bool(lin) => lin.offset,
+		};
+
+		let mut offset: DoubleIntVal = 0;
+		let mut divisor = 0;
+		for t in &terms {
+			offset += DoubleIntVal::from(term_offset(t));
+			// The running divisor never grows, so a single unit coefficient
+			// settles it for the whole constraint, which is the common case by a
+			// wide margin.
+			if divisor != 1 {
+				let scale = match t.0 {
+					IntView::Const(_) => continue,
+					IntView::Linear(lin) => lin.scale,
+					IntView::Bool(lin) => lin.scale,
+				};
+				divisor = gcd(divisor, scale.get().unsigned_abs());
+			}
+		}
+
+		// A divisor that is not representable as a coefficient cannot be divided
+		// out, but the offsets can still be folded. The divisor is still zero
+		// when no term carries a coefficient at all, which dividing by would be
+		// a panic rather than a no-op.
+		let divisor = IntVal::try_from(divisor).unwrap_or(1).max(1);
+		if offset == 0 && divisor <= 1 {
+			return Normalization::Normalized(terms, self.rhs);
+		}
+
+		let value = match normalize_rhs(self.rhs.into(), offset, divisor, self.comparator) {
+			NormalizedRhs::Inconsistent => return Normalization::Inconsistent,
+			NormalizedRhs::Tautology => return Normalization::Tautology,
+			NormalizedRhs::Value(value) => value,
+		};
+		let Ok(value) = IntVal::try_from(value) else {
+			return Normalization::Normalized(terms, self.rhs);
+		};
+
+		let wide_divisor = DoubleIntVal::from(divisor);
+		let mut normalized = Vec::with_capacity(terms.len());
+		for t in &terms {
+			// Taking the constant part out of a term shifts its bounds, so a
+			// range that was representable need not stay so. Dividing only ever
+			// shrinks them, and the division is exact because the bound less the
+			// offset is a coefficient times a value of the decision.
+			let shift = DoubleIntVal::from(term_offset(t));
+			let (min, max) = t.bounds(slv);
+			let min = (DoubleIntVal::from(min) - shift).div_euclid(wide_divisor);
+			let max = (DoubleIntVal::from(max) - shift).div_euclid(wide_divisor);
+			if IntVal::try_from(min).is_err() || IntVal::try_from(max).is_err() {
+				return Normalization::Normalized(terms, self.rhs);
+			}
+
+			normalized.push(solver::View(match t.0 {
+				// The value of a constant term has been folded into the
+				// right-hand side value already.
+				IntView::Const(_) => IntView::Const(0),
+				IntView::Linear(lin) => IntView::Linear(LinearView::new(
+					NonZero::new(lin.scale.get() / divisor).unwrap(),
+					0,
+					lin.var,
+				)),
+				IntView::Bool(lin) => IntView::Bool(LinearBoolView::new(
+					NonZero::new(lin.scale.get() / divisor).unwrap(),
+					0,
+					lin.var,
+				)),
+			}));
+		}
+
+		// Folding the offsets into the right-hand side value moves value out of
+		// the terms, so the sum of the normalized terms is not covered by the
+		// overflow check that chose `OF` for this constraint.
+		if !OF::HANDLE_OVERFLOW && IntLinear::<OverflowPossible>::can_overflow(slv, &normalized) {
+			return Normalization::Normalized(terms, self.rhs);
+		}
+		Normalization::Normalized(normalized, OF::Accumulator::from(value))
 	}
 }
 
@@ -546,7 +721,24 @@ where
 		});
 		let full_reif = matches!(self.reif, Some(ReifiedBy(_)));
 
-		let rhs = self.rhs;
+		// Fold the term offsets into the right-hand side value and divide out any
+		// common divisor that view extraction introduced, before anything
+		// inspects the coefficients.
+		let (terms, rhs) = match self.normalize(slv, terms) {
+			Normalization::Normalized(terms, rhs) => (terms, rhs),
+			Normalization::Inconsistent => {
+				return match r {
+					Some(r) => slv.add_clause([!r]),
+					None => Err(slv.declare_conflict(NO_REASON).into()),
+				};
+			}
+			Normalization::Tautology => {
+				return match r {
+					Some(r) if full_reif => slv.add_clause([r]),
+					_ => Ok(()),
+				};
+			}
+		};
 
 		let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
 
@@ -1079,7 +1271,10 @@ mod tests {
 
 	use crate::{
 		IntVal,
-		constraints::int_linear::{DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue},
+		constraints::int_linear::{
+			DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator, NormalizedRhs,
+			gcd, normalize_rhs,
+		},
 		model::{Model, view::View},
 		solver::{LiteralStrategy, Solver},
 	};
@@ -1100,6 +1295,66 @@ mod tests {
 		prb.linear(-a).le(-2).reified_by(r).post().unwrap();
 
 		prb.expect_solutions(&[a], expect![[r#"1"#]]);
+	}
+
+	#[test]
+	fn test_gcd() {
+		assert_eq!(gcd(0, 0), 0);
+		// Zero is the identity, so that the function can be folded from zero.
+		assert_eq!(gcd(0, 7), 7);
+		assert_eq!(gcd(7, 0), 7);
+		assert_eq!(gcd(12, 18), 6);
+		assert_eq!(gcd(18, 12), 6);
+		assert_eq!(gcd(7, 13), 1);
+		// The magnitude of `IntVal::MIN` is not representable as an `IntVal`.
+		assert_eq!(gcd(IntVal::MIN.unsigned_abs(), 0), 1 << 63);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_linear_eq_indivisible() {
+		// The sum of the terms steps by two, so it can never equal three. Note
+		// that the bounds of the terms do not reveal this.
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+
+		prb.linear(a * 2 + b * 2 + c * 2).eq(3).post().unwrap();
+
+		let res: Result<(Solver, _), _> = prb.lower().to_solver();
+		assert!(res.is_err());
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_linear_eq_indivisible_reified() {
+		// A reification of the same constraint must be false, and must leave the
+		// terms themselves unconstrained.
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+
+		prb.linear(a * 2 + b * 2 + c * 2)
+			.eq(3)
+			.reified_by(r)
+			.post()
+			.unwrap();
+
+		prb.expect_solutions(
+			&[a, b, c, r],
+			expect![[r#"
+    false, false, false, false
+    false, false, true, false
+    false, true, false, false
+    false, true, true, false
+    true, false, false, false
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
 	}
 
 	#[test]
@@ -1145,6 +1400,31 @@ mod tests {
 
 	#[test]
 	#[traced_test]
+	fn test_linear_le_common_divisor() {
+		// Dividing by two rounds the bound down to `a + b + c <= 2`, which forbids
+		// exactly the assignment that makes the original sum six.
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+
+		prb.linear(a * 2 + b * 2 + c * 2).le(5).post().unwrap();
+
+		prb.expect_solutions(
+			&[a, b, c],
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
 	fn test_linear_le_sat() {
 		let mut slv = Solver::default();
 		let a = slv
@@ -1186,6 +1466,31 @@ mod tests {
 
 	#[test]
 	#[traced_test]
+	fn test_linear_ne_indivisible() {
+		// The sum can never equal three, so the constraint holds vacuously.
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+
+		prb.linear(a * 2 + b * 2 + c * 2).ne(3).post().unwrap();
+
+		prb.expect_solutions(
+			&[a, b, c],
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false
+    true, true, true"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
 	fn test_linear_ne_sat() {
 		let mut slv = Solver::default();
 		let a = slv
@@ -1215,6 +1520,67 @@ mod tests {
 		2, 1, 2
 		2, 2, 1
 		2, 2, 2"#]],
+		);
+	}
+
+	#[test]
+	fn test_normalize_rhs() {
+		use LinComparator::{Equal, LessEq, NotEqual};
+
+		// `3(x + 1) + 6y ⋈ 20`: the terms carry a total offset of three and a
+		// common divisor of three, leaving `c = 17`. The offset has to reach the
+		// right-hand side before the divisibility is read off it — on the
+		// coefficients alone `20 mod 3 = 2` would give the right answer here for
+		// the wrong reason.
+		assert_eq!(normalize_rhs(20, 3, 3, Equal), NormalizedRhs::Inconsistent);
+		assert_eq!(normalize_rhs(20, 3, 3, NotEqual), NormalizedRhs::Tautology);
+		// `⌊17/3⌋ = 5`.
+		assert_eq!(normalize_rhs(20, 3, 3, LessEq), NormalizedRhs::Value(5));
+
+		// `21 − 3 = 18` is a multiple of three, so every comparator divides
+		// exactly and none of them is decided.
+		for cmp in [Equal, LessEq, NotEqual] {
+			assert_eq!(normalize_rhs(21, 3, 3, cmp), NormalizedRhs::Value(6));
+		}
+
+		// A unit divisor folds the offset and divides by nothing, which is the
+		// common case.
+		for cmp in [Equal, LessEq, NotEqual] {
+			assert_eq!(normalize_rhs(20, 3, 1, cmp), NormalizedRhs::Value(17));
+			assert_eq!(normalize_rhs(20, 0, 1, cmp), NormalizedRhs::Value(20));
+		}
+
+		// The division rounds towards negative infinity rather than towards
+		// zero, which is what `<=` needs.
+		assert_eq!(normalize_rhs(0, 1, 3, LessEq), NormalizedRhs::Value(-1));
+		assert_eq!(normalize_rhs(-8, 0, 3, LessEq), NormalizedRhs::Value(-3));
+		assert_eq!(normalize_rhs(0, 1, 3, Equal), NormalizedRhs::Inconsistent);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_offsets_fold_into_the_rhs() {
+		// `x + (y + 3) <= 5`, that is `x + y <= 2`.
+		//
+		// The fold cannot be observed from outside: an offset shifts a view's
+		// bounds consistently, so the propagator accepts the same assignments
+		// either way. This pins the equivalence, and [`test_normalize_rhs`] pins
+		// the arithmetic that the fold actually performs.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(0..=5);
+		let y = prb.new_int_decision(0..=5);
+
+		prb.linear(x + (y + 3)).le(5).post().unwrap();
+
+		prb.expect_solutions(
+			&[x, y],
+			expect![[r#"
+    0, 0
+    0, 1
+    0, 2
+    1, 0
+    1, 1
+    2, 0"#]],
 		);
 	}
 
