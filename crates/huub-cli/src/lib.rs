@@ -37,7 +37,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	lower::{LoweringError, ReduceType},
+	lower::{EncodeLevel, LoweringError, ReduceType},
 	model::deserialize::{
 		Goal,
 		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
@@ -53,7 +53,7 @@ use tracing::{subscriber::set_default, warn};
 
 pub use crate::cli::Cli;
 use crate::{
-	cli::{CliReduceType, CliSearchStrategy, CliSearchTrigger},
+	cli::{CliEncodeLevel, CliReduceType, CliSearchStrategy, CliSearchTrigger},
 	trace::ReverseMap,
 };
 
@@ -124,6 +124,7 @@ impl<'a> Cli<'a> {
 
 		let (mut slv, meta): (Solver, _) = match fzn
 			.lower()
+			.encode(self.encode.into())
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -424,6 +425,18 @@ impl<'a> Cli<'a> {
 	}
 }
 
+impl From<CliEncodeLevel> for EncodeLevel {
+	fn from(value: CliEncodeLevel) -> Self {
+		match value {
+			CliEncodeLevel::None => EncodeLevel::None,
+			CliEncodeLevel::Degenerate => EncodeLevel::Degenerate,
+			CliEncodeLevel::AtMostOne => EncodeLevel::AtMostOne,
+			CliEncodeLevel::Cardinality => EncodeLevel::Cardinality,
+			CliEncodeLevel::PseudoBoolean => EncodeLevel::PseudoBoolean,
+		}
+	}
+}
+
 impl From<CliReduceType> for ReduceType {
 	fn from(value: CliReduceType) -> Self {
 		match value {
@@ -487,7 +500,7 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{Lowerer, ReduceType};
+	use huub::lower::{EncodeLevel, Lowerer, ReduceType};
 
 	use crate::cli::{Cli, CliReduceType};
 
@@ -505,6 +518,7 @@ mod tests {
 	fn solver_backed_defaults() {
 		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
 
+		assert_eq!(EncodeLevel::from(cli.encode), Lowerer::DEFAULT_ENCODE);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);
 		assert_eq!(cli.cadical.conditioning, Lowerer::DEFAULT_CONDITIONING);

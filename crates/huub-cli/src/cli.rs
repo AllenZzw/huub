@@ -183,6 +183,13 @@ pub struct Cli<'a> {
 	)]
 	pub(crate) color: ColorChoice,
 
+	/// Turn Boolean linear constraints into clauses rather than leaving them to
+	/// a propagator, up to and including the given level.
+	///
+	/// The levels are cumulative, so each one also encodes every shape that the
+	/// levels before it encode.
+	#[arg(long, value_enum, value_name = "level", default_value_t = CliEncodeLevel::None, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode: CliEncodeLevel,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -224,6 +231,26 @@ pub struct Cli<'a> {
 	/// Print version information.
 	#[arg(short = 'V', long = "version", action = clap::ArgAction::Version, hide = true)]
 	pub(crate) version: Option<bool>,
+}
+
+/// Boolean linear encoding levels exposed through the CLI.
+///
+/// The levels are cumulative, in the order in which they are declared here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliEncodeLevel {
+	/// Encode nothing, leaving every Boolean linear constraint to a
+	/// propagator.
+	None,
+	/// Additionally encode the shapes that need no auxiliary variables and
+	/// admit no choice of encoding.
+	Degenerate,
+	/// Additionally encode the at-most-one family using a ladder encoding.
+	AtMostOne,
+	/// Additionally encode cardinality constraints using a sorting network.
+	Cardinality,
+	/// Additionally encode pseudo-Boolean constraints using a generalized
+	/// totalizer.
+	PseudoBoolean,
 }
 
 /// Clause-database reduction target functions exposed through the CLI.
@@ -315,6 +342,7 @@ impl<'a> Cli<'a> {
 			verbose: self.verbose,
 			trace_target: self.trace_target,
 			no_trace_target: self.no_trace_target,
+			encode: self.encode,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -368,6 +396,7 @@ impl Debug for Cli<'_> {
 			.field("verbose", &self.verbose)
 			.field("trace_target", &self.trace_target)
 			.field("no_trace_target", &self.no_trace_target)
+			.field("encode", &self.encode)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)

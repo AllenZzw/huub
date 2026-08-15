@@ -57,6 +57,32 @@ use crate::{
 	views::LinearBoolView,
 };
 
+/// How much of the Boolean linear constraint population is turned into clauses
+/// during lowering, rather than being left to a propagator.
+///
+/// The levels are cumulative: each one encodes every shape that the levels
+/// before it encode, and adds its own. They are therefore ordered, and the
+/// variants are declared from least to most encoding so that the derived
+/// [`Ord`] agrees with that order — a shape belonging to level `L` is encoded
+/// exactly when the selected level is at least `L`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum EncodeLevel {
+	/// Encode nothing; every Boolean linear constraint is given to a
+	/// propagator, which is the behaviour when no level is selected.
+	None,
+	/// Additionally encode the shapes that are degenerate, in the sense that
+	/// they need no auxiliary variables and admit no choice of encoding.
+	Degenerate,
+	/// Additionally encode the at-most-one family using a ladder encoding.
+	AtMostOne,
+	/// Additionally encode cardinality constraints using a sorting network.
+	Cardinality,
+	/// Additionally encode pseudo-Boolean constraints using a generalized
+	/// totalizer.
+	PseudoBoolean,
+}
+
 /// State of the breadth-first walk used to reconstruct the goal polarity in
 /// [`GoalPolarity::process`].
 #[derive(Debug, Default)]
@@ -101,6 +127,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// Whether to enable the globally blocked clause elimination (conditioning)
 	#[builder(default = Lowerer::DEFAULT_CONDITIONING)]
 	conditioning: bool,
+	/// How much of the Boolean linear constraint population to turn into
+	/// clauses rather than leave to a propagator.
+	#[builder(default = Lowerer::DEFAULT_ENCODE)]
+	encode: EncodeLevel,
 	/// Whether to enable inprocessing in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_INPROCESSING)]
 	inprocessing: bool,
@@ -229,6 +259,9 @@ pub struct LoweringContext<'a> {
 	/// Note that this is not a [`Solver`] object itself, but rather a
 	/// [`LoweringActions`] trait object to avoid generic parameters.
 	slv: &'a mut dyn LoweringActions,
+	/// How much of the Boolean linear constraint population to turn into
+	/// clauses rather than leave to a propagator.
+	encode: EncodeLevel,
 	/// The mapping from decision variables in the [`Model`] to the
 	/// corresponding view in the [`Solver`].
 	map: &'a LoweringMap,
@@ -545,6 +578,9 @@ impl Lowerer {
 	/// The default value when [`conditioning`](Lowerer::conditioning) is not
 	/// explicitly set.
 	pub const DEFAULT_CONDITIONING: bool = false;
+	/// The default value when [`encode`](Lowerer::encode) is not explicitly
+	/// set.
+	pub const DEFAULT_ENCODE: EncodeLevel = EncodeLevel::None;
 	/// The default value when [`inprocessing`](Lowerer::inprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_INPROCESSING: bool = false;
@@ -657,6 +693,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 		let (mut slv, map) = LowererComplete {
 			origin: &mut model,
 			conditioning: complete.conditioning,
+			encode: complete.encode,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
 			preprocessing: complete.preprocessing,
@@ -722,6 +759,7 @@ impl LowererComplete<&mut Model> {
 		let LowererComplete {
 			origin: model,
 			conditioning,
+			encode,
 			inprocessing,
 			int_eager_limit,
 			preprocessing,
@@ -805,7 +843,7 @@ impl LowererComplete<&mut Model> {
 		let map = map_builder.finalize();
 
 		// Create constraint data structures within the solver
-		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail);
+		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail, encode);
 		let lowered = model
 			.constraints
 			.iter()
@@ -877,6 +915,16 @@ impl<'a> LoweringContext<'a> {
 		Nogood::from_solver_views(sink)
 	}
 
+	/// The amount of the Boolean linear constraint population that is to be
+	/// turned into clauses rather than left to a propagator.
+	#[expect(
+		dead_code,
+		reason = "read once the encodings that it selects between are implemented"
+	)]
+	pub(crate) fn encode_level(&self) -> EncodeLevel {
+		self.encode
+	}
+
 	/// Read a trailed value from the [`Model`] trail.
 	pub fn model_trailed<T: Bytes>(&self, i: Trailed<T>) -> T {
 		T::from_bytes(self.trail[i.index as usize])
@@ -887,9 +935,11 @@ impl<'a> LoweringContext<'a> {
 		slv: &'a mut Solver<O>,
 		map: &'a LoweringMap,
 		trail: &'a [[u8; 8]],
+		encode: EncodeLevel,
 	) -> Self {
 		Self {
 			slv,
+			encode,
 			map,
 			error: None,
 			trail,
