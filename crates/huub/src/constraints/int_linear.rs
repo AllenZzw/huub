@@ -1174,6 +1174,7 @@ where
 			// returning only when it has, so that a shape left unencoded still
 			// reaches the propagators below.
 			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
+			let ladder = slv.encode_level() >= EncodeLevel::AtMostOne;
 			let reif = encode::Reified::new(r, full_reif);
 			match shape {
 				BoolShape::AllFalse => {
@@ -1202,17 +1203,37 @@ where
 						return encode::disjunction(slv, iter::empty(), reif);
 					}
 				}
-				BoolShape::AllButOne => census::record(slv, self, &terms, "bool-allbutone"),
+				BoolShape::AllButOne => {
+					census::record(slv, self, &terms, "bool-allbutone");
+					// Exactly one literal is false, which is the exactly-one
+					// shape over the negated literals.
+					if ladder && let Some(fwd) = reif.forward() {
+						let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
+						return encode::exactly_one(slv, &lits, fwd);
+					}
+				}
 				BoolShape::ExactlyOne => {
 					census::record(slv, self, &terms, "bool-exactly-one");
-					if encoding {
+					// A pair is an exclusive or, which costs no auxiliary
+					// decision and is therefore encoded a level before the
+					// ladder that a wider one takes. It is also the only width
+					// whose converse direction is cheap enough to state.
+					if encoding && (terms.len() == 2 || ladder) {
 						let lits = bool_lits(&terms);
-						if let &[a, b] = lits.as_slice() {
-							return encode::xor(slv, a, b, reif);
+						match (lits.as_slice(), reif.forward()) {
+							(&[a, b], _) => return encode::xor(slv, a, b, reif),
+							(_, Some(fwd)) => return encode::exactly_one(slv, &lits, fwd),
+							(_, None) => {}
 						}
 					}
 				}
-				BoolShape::AtMostOne => census::record(slv, self, &terms, "bool-atmostone"),
+				BoolShape::AtMostOne => {
+					census::record(slv, self, &terms, "bool-atmostone");
+					if ladder && let Some(fwd) = reif.forward() {
+						let lits = bool_lits(&terms);
+						return encode::at_most_one(slv, &lits, fwd);
+					}
+				}
 				BoolShape::Cardinality => census::record(slv, self, &terms, "bool-cardinality"),
 				BoolShape::Clause => {
 					census::record(slv, self, &terms, "bool-clause");
@@ -1993,6 +2014,53 @@ mod tests {
 	/// terms are Boolean decisions with equal scales, so the bound counts
 	/// literals.
 	#[test]
+	fn test_encode_all_but_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(2).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_but_one_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, false
+    false, true, false, false
+    false, true, true, false
+    false, true, true, true
+    true, false, false, false
+    true, false, true, false
+    true, false, true, true
+    true, true, false, false
+    true, true, false, true
+    true, true, true, false"#]],
+		);
+	}
+
+	#[test]
 	fn test_encode_all_false() {
 		let mut prb = Model::default();
 		let a = prb.new_bool_decision();
@@ -2067,6 +2135,132 @@ mod tests {
 	}
 
 	#[test]
+	fn test_encode_at_most_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	/// The ladder costs auxiliary decisions, so the degenerate level must leave
+	/// the shape to its propagators.
+	#[test]
+	fn test_encode_at_most_one_falls_through_below_its_level() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.le(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// A fully reified `AtMostOne` asks for the converse direction, which the
+	/// ladder does not state, so it must keep falling through to its
+	/// propagators.
+	#[test]
+	fn test_encode_at_most_one_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.le(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, true
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// Five literals leave three rungs to carry along, so the ladder is walked
+	/// rather than only entered and left.
+	#[test]
+	fn test_encode_at_most_one_wide() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1)
+			.le(1)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, true, false, false
+    false, true, false, false, false
+    true, false, false, false, false"#]],
+		);
+	}
+
+	#[test]
 	fn test_encode_clause() {
 		let mut prb = Model::default();
 		let a = prb.new_bool_decision();
@@ -2134,8 +2328,9 @@ mod tests {
 		);
 	}
 
-	/// A wider `ExactlyOne` is not degenerate, so it must keep falling through
-	/// to its propagators until the at-most-one family has an encoding.
+	/// A wider `ExactlyOne` costs an auxiliary decision, so it is not
+	/// degenerate and must keep falling through to its propagators at that
+	/// level.
 	#[test]
 	fn test_encode_exactly_one_of_three_falls_through() {
 		let mut prb = Model::default();
@@ -2150,6 +2345,84 @@ mod tests {
     false, false, true
     false, true, false
     true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_three_ladder() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_three_ladder_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// A fully reified `ExactlyOne` asks for the converse direction, which the
+	/// ladder does not state, so it must keep falling through to its
+	/// propagators. Were it encoded forward-only, the reification would be left
+	/// free to be false on a solution and this would gain solutions.
+	#[test]
+	fn test_encode_exactly_one_of_three_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
 		);
 	}
 

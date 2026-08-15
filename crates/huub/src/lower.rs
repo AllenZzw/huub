@@ -947,6 +947,18 @@ impl<'a> LoweringContext<'a> {
 		solver::Decision(self.slv.new_var_range(1).start().into()).into()
 	}
 
+	/// Create `len` new Boolean decisions for the [`Solver`] at once.
+	///
+	/// An encoding that needs a run of auxiliary decisions takes them from here
+	/// rather than one at a time, because the solver allocates a contiguous
+	/// range in a single step.
+	pub fn new_bool_decisions(&mut self, len: usize) -> Vec<solver::View<bool>> {
+		self.slv
+			.new_var_range(len)
+			.map(|v| solver::Decision(v.into()).into())
+			.collect()
+	}
+
 	/// Map a [`model::View`] to its corresponding [`solver::View`].
 	pub fn solver_view<T: solver::DefaultView + model::DefaultView>(
 		&mut self,
