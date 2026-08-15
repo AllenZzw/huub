@@ -917,10 +917,6 @@ impl<'a> LoweringContext<'a> {
 
 	/// The amount of the Boolean linear constraint population that is to be
 	/// turned into clauses rather than left to a propagator.
-	#[expect(
-		dead_code,
-		reason = "read once the encodings that it selects between are implemented"
-	)]
 	pub(crate) fn encode_level(&self) -> EncodeLevel {
 		self.encode
 	}

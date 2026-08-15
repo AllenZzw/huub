@@ -4,8 +4,9 @@
 //! integer decision variables.
 
 pub(crate) mod census;
+pub(crate) mod encode;
 
-use std::{any::TypeId, num::NonZero};
+use std::{any::TypeId, iter, num::NonZero};
 
 use itertools::{Either, Itertools};
 use pindakaas::propositional_logic::Formula;
@@ -28,7 +29,7 @@ use crate::{
 		overflow::{OverflowImpossible, OverflowMode, OverflowPossible},
 		true_type::True,
 	},
-	lower::{LoweringContext, LoweringError},
+	lower::{EncodeLevel, LoweringContext, LoweringError},
 	model::{self, expressions::proposition::PropositionConstraint},
 	solver::{
 		self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel,
@@ -246,6 +247,21 @@ fn bezout(a: DoubleIntVal, b: DoubleIntVal) -> (DoubleIntVal, DoubleIntVal) {
 	} else {
 		(old_r, old_u)
 	}
+}
+
+/// The literals of an all-Boolean constraint, in the order of its terms.
+///
+/// Only the shape's own literal is taken, because the scale and the offset that
+/// [`bool_shape`] divided and folded away are what leave a shape stated in
+/// terms of the literals alone.
+fn bool_lits(terms: &[solver::View<IntVal>]) -> Vec<solver::View<bool>> {
+	terms
+		.iter()
+		.map(|v| match v.0 {
+			IntView::Bool(bv) => bv.var.into(),
+			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
+		})
+		.collect()
 }
 
 /// Classify an all-Boolean integer linear constraint by the shape of its terms.
@@ -1124,14 +1140,12 @@ where
 							Ok(())
 						}
 					}
-					// No assignment satisfies the equality, so it cannot hold.
 					(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
 					(None, Some(r)) => slv.add_clause([!r]),
 				}
 			} else if self.comparator == LinComparator::NotEqual {
 				census::record(slv, self, &terms, "unique-ne");
 				match (assignment, r) {
-					// The disequality forbids exactly that one assignment.
 					(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
 					(Some([e0, e1]), Some(r)) => {
 						slv.add_clause([!r, !e0, !e1])?;
@@ -1142,8 +1156,6 @@ where
 							Ok(())
 						}
 					}
-					// The assignment the disequality forbids does not exist, so the
-					// constraint holds however the terms are assigned.
 					(None, None) => Ok(()),
 					(None, Some(r)) => {
 						if full_reif {
@@ -1156,20 +1168,71 @@ where
 			} else {
 				unreachable!("a unique solution is only sought for `=` and `!=`")
 			};
-		} else if let Some((shape, _)) = bool_shape(self.comparator, rhs.into(), &terms) {
+		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
 			// Every term ranges over at most two values, so the constraint counts
-			// or weighs literals.
+			// or weighs literals. Each arm records its shape and then encodes it,
+			// returning only when it has, so that a shape left unencoded still
+			// reaches the propagators below.
+			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
+			let reif = encode::Reified::new(r, full_reif);
 			match shape {
-				BoolShape::AllFalse => census::record(slv, self, &terms, "bool-allfalse"),
-				BoolShape::AllTrue => census::record(slv, self, &terms, "bool-alltrue"),
-				BoolShape::Trivial => census::record(slv, self, &terms, "bool-trivial"),
-				BoolShape::Unsatisfiable => census::record(slv, self, &terms, "bool-unsat"),
+				BoolShape::AllFalse => {
+					census::record(slv, self, &terms, "bool-allfalse");
+					if encoding {
+						let lits = bool_lits(&terms);
+						return encode::conjunction(slv, lits.iter().map(|&l| !l), reif);
+					}
+				}
+				BoolShape::AllTrue => {
+					census::record(slv, self, &terms, "bool-alltrue");
+					if encoding {
+						let lits = bool_lits(&terms);
+						return encode::conjunction(slv, lits.iter().copied(), reif);
+					}
+				}
+				BoolShape::Trivial => {
+					census::record(slv, self, &terms, "bool-trivial");
+					if encoding {
+						return encode::conjunction(slv, iter::empty(), reif);
+					}
+				}
+				BoolShape::Unsatisfiable => {
+					census::record(slv, self, &terms, "bool-unsat");
+					if encoding {
+						return encode::disjunction(slv, iter::empty(), reif);
+					}
+				}
 				BoolShape::AllButOne => census::record(slv, self, &terms, "bool-allbutone"),
-				BoolShape::ExactlyOne => census::record(slv, self, &terms, "bool-exactly-one"),
+				BoolShape::ExactlyOne => {
+					census::record(slv, self, &terms, "bool-exactly-one");
+					if encoding {
+						let lits = bool_lits(&terms);
+						if let &[a, b] = lits.as_slice() {
+							return encode::xor(slv, a, b, reif);
+						}
+					}
+				}
 				BoolShape::AtMostOne => census::record(slv, self, &terms, "bool-atmostone"),
 				BoolShape::Cardinality => census::record(slv, self, &terms, "bool-cardinality"),
-				BoolShape::Clause => census::record(slv, self, &terms, "bool-clause"),
-				BoolShape::NotExactlyK => census::record(slv, self, &terms, "bool-not-exactly-k"),
+				BoolShape::Clause => {
+					census::record(slv, self, &terms, "bool-clause");
+					if encoding {
+						let lits = bool_lits(&terms);
+						return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
+					}
+				}
+				BoolShape::NotExactlyK => {
+					census::record(slv, self, &terms, "bool-not-exactly-k");
+					if encoding {
+						let lits = bool_lits(&terms);
+						match (lits.as_slice(), k) {
+							(&[a, b], 0) => return encode::disjunction(slv, [a, b], reif),
+							(&[a, b], 1) => return encode::xnor(slv, a, b, reif),
+							(&[a, b], 2) => return encode::disjunction(slv, [!a, !b], reif),
+							_ => {}
+						}
+					}
+				}
 				BoolShape::PseudoBoolean => census::record(slv, self, &terms, "bool-pseudoboolean"),
 			};
 		} else if let [t0, t1] = terms.as_slice()
@@ -1738,6 +1801,7 @@ mod tests {
 			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape, gcd,
 			normalize_rhs, unique_assignment,
 		},
+		lower::EncodeLevel,
 		model::{Model, deserialize::AnyView as ModelView, view::View},
 		solver::{self, Decision, LiteralStrategy, Solver, view::integer::IntView},
 		views::LinearBoolView,
@@ -1920,6 +1984,290 @@ mod tests {
 		prb.linear(-a).le(-2).reified_by(r).post().unwrap();
 
 		prb.expect_solutions(&[a], expect![[r#"1"#]]);
+	}
+
+	/// Every degenerate shape, at each of the three reifications, checked
+	/// against the solution set that the propagators produce for it.
+	///
+	/// The models are built so that `bool_shape` reaches the intended arm: the
+	/// terms are Boolean decisions with equal scales, so the bound counts
+	/// literals.
+	#[test]
+	fn test_encode_all_false() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(0).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_false_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(0)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_true() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    true, true, true"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_true_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(2)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, true, false
+    true, false, false
+    true, true, true"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_clause() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(2).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_clause_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.le(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_clause_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.le(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, true
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	/// A wider `ExactlyOne` is not degenerate, so it must keep falling through
+	/// to its propagators until the at-most-one family has an encoding.
+	#[test]
+	fn test_encode_exactly_one_of_three_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_two() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, true
+    true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_two_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_not_exactly_k_of_two() {
+		// Each of the three bounds a two-literal disequality can take.
+		for (k, expected) in [
+			(
+				0,
+				expect![[r#"
+    false, true
+    true, false
+    true, true"#]],
+			),
+			(
+				1,
+				expect![[r#"
+    false, false
+    true, true"#]],
+			),
+			(
+				2,
+				expect![[r#"
+    false, false
+    false, true
+    true, false"#]],
+			),
+		] {
+			let mut prb = Model::default();
+			let a = prb.new_bool_decision();
+			let b = prb.new_bool_decision();
+			prb.linear(a * 1 + b * 1).ne(k).post().unwrap();
+			prb.expect_solutions_encoded(&[a, b], EncodeLevel::Degenerate, expected);
+		}
+	}
+
+	#[test]
+	fn test_encode_not_exactly_k_of_two_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.ne(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, true"#]],
+		);
+	}
+
+	/// A scale that the right-hand side is not a multiple of settles the
+	/// constraint without a count, which the encoding must state rather than
+	/// leave to a propagator.
+	#[test]
+	fn test_encode_unsatisfiable_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 2 + b * 2)
+			.eq(3)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Degenerate,
+			expect![[r#"
+    false, false, false
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
 	}
 
 	#[test]

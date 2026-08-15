@@ -15,6 +15,7 @@ use crate::{
 		Conflict,
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
 	},
+	lower::EncodeLevel,
 	model::{Model, deserialize::AnyView as ModelView},
 	solver::{
 		AnyView as SolverView, LiteralStrategy, Solver, Status, Valuation, Value,
@@ -331,6 +332,44 @@ impl Model {
 			.map(|v| map.get_any(&mut slv, v.clone().into()))
 			.collect_vec();
 		slv.expect_solutions(&vars, expected);
+	}
+
+	/// Check the solutions of the model against `expected` twice: once with
+	/// every Boolean linear shape left to its propagator, and once with the
+	/// shapes up to `level` encoded into clauses instead.
+	///
+	/// Both runs share the one expectation, so the encoding is held to the
+	/// solution set that the propagators produce rather than only to a value
+	/// written down beside it.
+	pub(crate) fn expect_solutions_encoded<V: Into<ModelView> + Clone>(
+		self,
+		vars: &[V],
+		level: EncodeLevel,
+		expected: Expect,
+	) {
+		let solutions = |mut model: Model, level: EncodeLevel| {
+			let (mut slv, map): (Solver, _) = model.lower().encode(level).to_solver().unwrap();
+			let vars = vars
+				.iter()
+				.map(|v| map.get_any(&mut slv, v.clone().into()))
+				.collect_vec();
+			let mut solns: Vec<Vec<Value>> = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			solns
+		};
+
+		assert_eq!(
+			solutions(self.clone(), EncodeLevel::None),
+			solutions(self.clone(), level),
+			"the encoding at {level:?} does not have the solutions of the propagators"
+		);
+		self.expect_solutions(vars, expected);
 	}
 }
 
