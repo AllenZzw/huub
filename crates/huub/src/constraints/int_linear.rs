@@ -1234,7 +1234,22 @@ where
 						return encode::at_most_one(slv, &lits, fwd);
 					}
 				}
-				BoolShape::Cardinality => census::record(slv, self, &terms, "bool-cardinality"),
+				BoolShape::Cardinality => {
+					census::record(slv, self, &terms, "bool-cardinality");
+					if slv.encode_level() >= EncodeLevel::Cardinality
+						&& let Some(fwd) = reif.forward()
+						&& let Ok(k) = usize::try_from(k)
+					{
+						let lits = bool_lits(&terms);
+						// An equality bounds how many literals may be false as
+						// well, which is the same shape over the negations.
+						if self.comparator == LinComparator::Equal {
+							let rest = lits.iter().map(|&l| !l).collect_vec();
+							encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
+						}
+						return encode::at_most_k(slv, &lits, k, fwd);
+					}
+				}
 				BoolShape::Clause => {
 					census::record(slv, self, &terms, "bool-clause");
 					if encoding {
@@ -2257,6 +2272,342 @@ mod tests {
     false, false, true, false, false
     false, true, false, false, false
     true, false, false, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_eq() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.eq(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_eq_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.eq(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, true, false
+    false, false, true, false, false
+    false, false, true, true, false
+    false, false, true, true, true
+    false, true, false, false, false
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
+		);
+	}
+
+	/// Six literals round the network up to eight, so the padding that the
+	/// comparators fold away is carried through a whole merge.
+	#[test]
+	fn test_encode_cardinality_eq_padded() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1)
+			.eq(3)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, true, true, true
+    false, false, true, false, true, true
+    false, false, true, true, false, true
+    false, false, true, true, true, false
+    false, true, false, false, true, true
+    false, true, false, true, false, true
+    false, true, false, true, true, false
+    false, true, true, false, false, true
+    false, true, true, false, true, false
+    false, true, true, true, false, false
+    true, false, false, false, true, true
+    true, false, false, true, false, true
+    true, false, false, true, true, false
+    true, false, true, false, false, true
+    true, false, true, false, true, false
+    true, false, true, true, false, false
+    true, true, false, false, false, true
+    true, true, false, false, true, false
+    true, true, false, true, false, false
+    true, true, true, false, false, false"#]],
+		);
+	}
+
+	/// The network costs auxiliary decisions, so a level below its own must
+	/// leave the shape to its propagators.
+	#[test]
+	fn test_encode_cardinality_falls_through_below_its_level() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_le() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_le_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, false, true, true, true
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
+		);
+	}
+
+	/// Padding and a bound below the width at once, so that the outputs the
+	/// network drops and the ones a comparator folds a constant out of are both
+	/// in play.
+	#[test]
+	fn test_encode_cardinality_le_padded() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false, false
+    false, false, false, false, false, true
+    false, false, false, false, true, false
+    false, false, false, false, true, true
+    false, false, false, true, false, false
+    false, false, false, true, false, true
+    false, false, false, true, true, false
+    false, false, true, false, false, false
+    false, false, true, false, false, true
+    false, false, true, false, true, false
+    false, false, true, true, false, false
+    false, true, false, false, false, false
+    false, true, false, false, false, true
+    false, true, false, false, true, false
+    false, true, false, true, false, false
+    false, true, true, false, false, false
+    true, false, false, false, false, false
+    true, false, false, false, false, true
+    true, false, false, false, true, false
+    true, false, false, true, false, false
+    true, false, true, false, false, false
+    true, true, false, false, false, false"#]],
+		);
+	}
+
+	/// A bound well below the width leaves the network asking for fewer outputs
+	/// than a half of it produces, which is the case that drops the rest.
+	#[test]
+	fn test_encode_cardinality_le_truncated() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, true, false, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, true, false, false
+    true, true, false, false, false"#]],
+		);
+	}
+
+	/// A fully reified cardinality constraint asks for the converse direction,
+	/// which the network does not state, so it must keep falling through to its
+	/// propagators.
+	#[test]
+	fn test_encode_cardinality_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, true
+    false, false, false, true, true
+    false, false, true, false, true
+    false, false, true, true, true
+    false, true, false, false, true
+    false, true, false, true, true
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, true
+    true, false, false, true, true
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
 		);
 	}
 

@@ -6,9 +6,11 @@
 //!
 //! [`bool_shape`]: super::bool_shape
 
+use itertools::Itertools;
+
 use crate::{
 	lower::{LoweringContext, LoweringError},
-	solver,
+	solver::{self, BoolView},
 };
 
 /// A reification that asks only that a constraint follows from it.
@@ -39,6 +41,36 @@ pub(crate) enum Reified {
 	Implied(solver::View<bool>),
 	/// The constraint holds unconditionally.
 	Plain,
+}
+
+/// Encode that at most `k` literals in `lits` hold, using a sorting network.
+///
+/// The network's outputs are the literals sorted greatest first, so its `k`th
+/// output holds exactly when `k + 1` literals do, and refusing that output is
+/// the constraint. Only one direction of the network is stated: the literals
+/// force the outputs up and nothing forces them down, so an output is refused
+/// only where the literals raise it, and no clause needs to read an input back
+/// off an output.
+///
+/// Only that refusal is conditional on the reification. The rest of the network
+/// defines its outputs from its inputs, and raising every output satisfies all
+/// of it, so stating it unconditionally constrains no literal.
+pub(crate) fn at_most_k(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	k: usize,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	if k >= lits.len() {
+		return Ok(());
+	}
+	// The network joins runs of equal length, so its width is rounded up to a
+	// power of two with literals that cannot hold, which the comparators fold
+	// back out. Only the outputs up to the bound are asked for.
+	let mut padded = lits.to_vec();
+	padded.resize(lits.len().next_power_of_two(), false.into());
+	let out = sorted(slv, &padded, (k + 1).next_power_of_two())?;
+	slv.add_clause(reif.clause([!out[k]]))
 }
 
 /// Encode that at most one literal in `lits` holds, using a ladder of
@@ -73,6 +105,31 @@ pub(crate) fn at_most_one(
 		slv.add_clause(reif.clause([!lit, !below]))?;
 	}
 	slv.add_clause(reif.clause([!lits[lits.len() - 1], !ladder[ladder.len() - 1]]))
+}
+
+/// The greater and the lesser of two literals, as a pair of decisions that the
+/// literals raise but that lower nothing back.
+fn compared(
+	slv: &mut LoweringContext<'_>,
+	x: solver::View<bool>,
+	y: solver::View<bool>,
+) -> Result<(solver::View<bool>, solver::View<bool>), LoweringError> {
+	// A literal that cannot hold is the lesser of any pair, which is what keeps
+	// the padding that rounds the network up to a power of two nearly free.
+	// Nothing here builds a constant that does hold, so it has no arm of its
+	// own; the general case below would state it correctly in any event,
+	// because a clause folds its constants away as it is added.
+	match (x.0, y.0) {
+		(BoolView::Const(false), _) => return Ok((y, false.into())),
+		(_, BoolView::Const(false)) => return Ok((x, false.into())),
+		_ => {}
+	}
+	let pair = slv.new_bool_decisions(2);
+	let (hi, lo) = (pair[0], pair[1]);
+	slv.add_clause([!x, hi])?;
+	slv.add_clause([!y, hi])?;
+	slv.add_clause([!x, !y, lo])?;
+	Ok((hi, lo))
 }
 
 /// Encode that every literal in `lits` holds.
@@ -126,6 +183,65 @@ pub(crate) fn exactly_one(
 ) -> Result<(), LoweringError> {
 	slv.add_clause(reif.clause(lits.iter().copied()))?;
 	at_most_one(slv, lits, reif)
+}
+
+/// Two runs sorted greatest first, joined into one, by Batcher's odd-even
+/// merge.
+///
+/// The runs are of equal length, and that length is a power of two. Merging the
+/// even positions of both runs and the odd positions of both runs separately
+/// leaves two results that, read alongside each other, are out of order by at
+/// most one place, so a single comparator per place finishes the join.
+fn merged(
+	slv: &mut LoweringContext<'_>,
+	a: &[solver::View<bool>],
+	b: &[solver::View<bool>],
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
+	if let (&[a], &[b]) = (a, b) {
+		let (hi, lo) = compared(slv, a, b)?;
+		return Ok(vec![hi, lo]);
+	}
+	let every_other = |run: &[solver::View<bool>], from: usize| {
+		run.iter().skip(from).step_by(2).copied().collect_vec()
+	};
+	let evens = merged(slv, &every_other(a, 0), &every_other(b, 0))?;
+	let odds = merged(slv, &every_other(a, 1), &every_other(b, 1))?;
+	// The greatest of the whole is the greatest of the even positions, and the
+	// least is the least of the odd ones; each place in between is settled by
+	// one comparator.
+	let mut out = Vec::with_capacity(2 * a.len());
+	out.push(evens[0]);
+	for (&x, &y) in evens[1..].iter().zip(&odds) {
+		let (hi, lo) = compared(slv, x, y)?;
+		out.push(hi);
+		out.push(lo);
+	}
+	out.push(odds[odds.len() - 1]);
+	Ok(out)
+}
+
+/// The greatest `limit` of `lits`, sorted greatest first.
+///
+/// Both `lits.len()` and `limit` are powers of two, so every merge below joins
+/// two runs of equal length, and the result holds `min(lits.len(), limit)`
+/// literals. Dropping all but the first `limit` of a half is sound because the
+/// `i`th greatest of the whole lies at position `i` or earlier within whichever
+/// half it came from.
+fn sorted(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	limit: usize,
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	if lits.len() < 2 {
+		return Ok(lits.to_vec());
+	}
+	let (left, right) = lits.split_at(lits.len() / 2);
+	let left = sorted(slv, left, limit)?;
+	let right = sorted(slv, right, limit)?;
+	let mut out = merged(slv, &left, &right)?;
+	out.truncate(limit);
+	Ok(out)
 }
 
 /// Encode that `a` and `b` take the same value.
