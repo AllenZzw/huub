@@ -429,6 +429,7 @@ impl From<CliEncodeLevel> for EncodeLevel {
 	fn from(value: CliEncodeLevel) -> Self {
 		match value {
 			CliEncodeLevel::None => EncodeLevel::None,
+			CliEncodeLevel::UniqueTwoTerm => EncodeLevel::UniqueTwoTerm,
 			CliEncodeLevel::Degenerate => EncodeLevel::Degenerate,
 			CliEncodeLevel::AtMostOne => EncodeLevel::AtMostOne,
 			CliEncodeLevel::Cardinality => EncodeLevel::Cardinality,

@@ -71,6 +71,10 @@ pub enum EncodeLevel {
 	/// Encode nothing; every Boolean linear constraint is given to a
 	/// propagator, which is the behaviour when no level is selected.
 	None,
+	/// Additionally encode the two-term constraints whose domains admit at most
+	/// one solution, which state a conjunction of equality literals rather than
+	/// a sum.
+	UniqueTwoTerm,
 	/// Additionally encode the shapes that are degenerate, in the sense that
 	/// they need no auxiliary variables and admit no choice of encoding.
 	Degenerate,

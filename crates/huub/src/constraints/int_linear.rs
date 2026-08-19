@@ -1138,57 +1138,67 @@ where
 			// The domains admit at most one solution, so the constraint states a
 			// conjunction of two equality literals rather than a sum, and a handful
 			// of clauses says all of it.
-			let assignment = match solution {
-				UniqueSolution::Assignment(vals) => Some([
-					terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
-					terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
-				]),
-				UniqueSolution::Unsatisfiable => None,
-			};
-			return if self.comparator == LinComparator::Equal {
-				census::record(slv, self, &terms, "unique-eq");
-				match (assignment, r) {
-					(Some([e0, e1]), None) => {
-						slv.add_clause([e0])?;
-						slv.add_clause([e1])
+			census::record(
+				slv,
+				self,
+				&terms,
+				match self.comparator {
+					LinComparator::Equal => "unique-eq",
+					LinComparator::NotEqual => "unique-ne",
+					_ => unreachable!("a unique solution is only sought for `=` and `!=`"),
+				},
+			);
+			// The equality literals are only asked for once the level admits
+			// this shape, because asking for one creates it in the solver.
+			if slv.encode_level() >= EncodeLevel::UniqueTwoTerm {
+				let assignment = match solution {
+					UniqueSolution::Assignment(vals) => Some([
+						terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
+						terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
+					]),
+					UniqueSolution::Unsatisfiable => None,
+				};
+				return if self.comparator == LinComparator::Equal {
+					match (assignment, r) {
+						(Some([e0, e1]), None) => {
+							slv.add_clause([e0])?;
+							slv.add_clause([e1])
+						}
+						(Some([e0, e1]), Some(r)) => {
+							slv.add_clause([!r, e0])?;
+							slv.add_clause([!r, e1])?;
+							if full_reif {
+								slv.add_clause([!e0, !e1, r])
+							} else {
+								Ok(())
+							}
+						}
+						(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
+						(None, Some(r)) => slv.add_clause([!r]),
 					}
-					(Some([e0, e1]), Some(r)) => {
-						slv.add_clause([!r, e0])?;
-						slv.add_clause([!r, e1])?;
-						if full_reif {
-							slv.add_clause([!e0, !e1, r])
-						} else {
-							Ok(())
+				} else {
+					match (assignment, r) {
+						(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
+						(Some([e0, e1]), Some(r)) => {
+							slv.add_clause([!r, !e0, !e1])?;
+							if full_reif {
+								slv.add_clause([r, e0])?;
+								slv.add_clause([r, e1])
+							} else {
+								Ok(())
+							}
+						}
+						(None, None) => Ok(()),
+						(None, Some(r)) => {
+							if full_reif {
+								slv.add_clause([r])
+							} else {
+								Ok(())
+							}
 						}
 					}
-					(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
-					(None, Some(r)) => slv.add_clause([!r]),
-				}
-			} else if self.comparator == LinComparator::NotEqual {
-				census::record(slv, self, &terms, "unique-ne");
-				match (assignment, r) {
-					(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
-					(Some([e0, e1]), Some(r)) => {
-						slv.add_clause([!r, !e0, !e1])?;
-						if full_reif {
-							slv.add_clause([r, e0])?;
-							slv.add_clause([r, e1])
-						} else {
-							Ok(())
-						}
-					}
-					(None, None) => Ok(()),
-					(None, Some(r)) => {
-						if full_reif {
-							slv.add_clause([r])
-						} else {
-							Ok(())
-						}
-					}
-				}
-			} else {
-				unreachable!("a unique solution is only sought for `=` and `!=`")
-			};
+				};
+			}
 		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
 			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
 			let ladder = slv.encode_level() >= EncodeLevel::AtMostOne;
@@ -3656,7 +3666,7 @@ mod tests {
 		let x = prb.new_int_decision(0..=2);
 		let y = prb.new_int_decision(0..=5);
 		prb.linear(x + y * 3).eq(7).post().unwrap();
-		prb.expect_solutions(&[x, y], expect![[r#"1, 2"#]]);
+		prb.expect_solutions_encoded(&[x, y], EncodeLevel::UniqueTwoTerm, expect![[r#"1, 2"#]]);
 	}
 
 	#[test]
@@ -3682,8 +3692,9 @@ mod tests {
 		let y = prb.new_int_decision(0..=2);
 		let r = prb.new_bool_decision();
 		prb.linear(x + y * 3).eq(7).reified_by(r).post().unwrap();
-		prb.expect_solutions(
+		prb.expect_solutions_encoded(
 			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			EncodeLevel::UniqueTwoTerm,
 			expect![[r#"
     0, 0, false
     0, 1, false
@@ -3705,8 +3716,9 @@ mod tests {
 		let y = prb.new_int_decision(0..=1);
 		let r = prb.new_bool_decision();
 		prb.linear(x + y * 3).eq(8).reified_by(r).post().unwrap();
-		prb.expect_solutions(
+		prb.expect_solutions_encoded(
 			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			EncodeLevel::UniqueTwoTerm,
 			expect![[r#"
     0, 0, false
     0, 1, false
@@ -3722,8 +3734,9 @@ mod tests {
 		let x = prb.new_int_decision(0..=2);
 		let y = prb.new_int_decision(0..=2);
 		prb.linear(x + y * 3).ne(7).post().unwrap();
-		prb.expect_solutions(
+		prb.expect_solutions_encoded(
 			&[x, y],
+			EncodeLevel::UniqueTwoTerm,
 			expect![[r#"
     0, 0
     0, 1
@@ -3744,8 +3757,9 @@ mod tests {
 		let x = prb.new_int_decision(0..=1);
 		let y = prb.new_int_decision(0..=1);
 		prb.linear(x + y * 3).ne(8).post().unwrap();
-		prb.expect_solutions(
+		prb.expect_solutions_encoded(
 			&[x, y],
+			EncodeLevel::UniqueTwoTerm,
 			expect![[r#"
     0, 0
     0, 1
@@ -3763,8 +3777,9 @@ mod tests {
 		let y = prb.new_int_decision(0..=2);
 		let r = prb.new_bool_decision();
 		prb.linear(x + y * 3).ne(7).reified_by(r).post().unwrap();
-		prb.expect_solutions(
+		prb.expect_solutions_encoded(
 			&[ModelView::from(x), ModelView::from(y), ModelView::from(r)],
+			EncodeLevel::UniqueTwoTerm,
 			expect![[r#"
     0, 0, true
     0, 1, true

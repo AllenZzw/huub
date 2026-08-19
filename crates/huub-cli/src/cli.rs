@@ -241,6 +241,9 @@ pub(crate) enum CliEncodeLevel {
 	/// Encode nothing, leaving every Boolean linear constraint to a
 	/// propagator.
 	None,
+	/// Additionally encode the two-term constraints whose domains admit at most
+	/// one solution.
+	UniqueTwoTerm,
 	/// Additionally encode the shapes that need no auxiliary variables and
 	/// admit no choice of encoding.
 	Degenerate,
