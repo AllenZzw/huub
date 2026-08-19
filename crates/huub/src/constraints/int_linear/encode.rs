@@ -78,36 +78,12 @@ pub(crate) fn at_most_k(
 
 /// Encode that at most one literal in `lits` holds, using a ladder of
 /// auxiliary decisions.
-///
-/// The `i`th rung records that a literal at or before position `i` holds, and
-/// is carried along the ladder, so that a later literal meeting a raised rung
-/// is what the encoding refuses. Only one direction of that reading is stated:
-/// a rung may be raised with no literal below it, which costs nothing because
-/// raising a rung never satisfies a clause that a literal would not.
-///
-/// This costs `n - 1` auxiliary decisions and `3n - 4` clauses, against the
-/// `n(n-1)/2` clauses and no auxiliary decision of stating every pair.
 pub(crate) fn at_most_one(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	reif: Forward,
 ) -> Result<(), LoweringError> {
-	// A ladder spans the gaps between the literals, of which fewer than two
-	// literals leave none; the shapes that reach here have at least three.
-	if lits.len() < 2 {
-		return Ok(());
-	}
-	let ladder = slv.new_bool_decisions(lits.len() - 1);
-	slv.add_clause(reif.clause([!lits[0], ladder[0]]))?;
-	// Each literal but the first raises its own rung, inherits the rung below
-	// it, and may not be met by one already raised. The last literal needs the
-	// refusal alone, because no rung is carried past it.
-	for ((&lit, &below), &rung) in lits[1..].iter().zip(&ladder).zip(&ladder[1..]) {
-		slv.add_clause(reif.clause([!lit, rung]))?;
-		slv.add_clause(reif.clause([!below, rung]))?;
-		slv.add_clause(reif.clause([!lit, !below]))?;
-	}
-	slv.add_clause(reif.clause([!lits[lits.len() - 1], !ladder[ladder.len() - 1]]))
+	ladder(slv, lits, false, reif)
 }
 
 /// Encode that the weighted literals in `terms` sum to at most `bound`, using a
@@ -205,7 +181,8 @@ pub(crate) fn disjunction(
 	Ok(())
 }
 
-/// Encode that exactly one literal in `lits` holds.
+/// Encode that exactly one literal in `lits` holds, using a ladder of
+/// auxiliary decisions.
 ///
 /// An empty `lits` cannot hold, so it is a conflict when the constraint is
 /// unconditional, and fixes the reification to false otherwise.
@@ -214,8 +191,42 @@ pub(crate) fn exactly_one(
 	lits: &[solver::View<bool>],
 	reif: Forward,
 ) -> Result<(), LoweringError> {
-	slv.add_clause(reif.clause(lits.iter().copied()))?;
-	at_most_one(slv, lits, reif)
+	ladder(slv, lits, true, reif)
+}
+
+/// Encode that at most one literal in `lits` holds, or exactly one when
+/// `exactly`, with a ladder of auxiliary decisions.
+///
+/// Rung `i` records that the literal holding, if one does, lies at or after
+/// position `i`, so the rungs fall exactly once and only where the literal that
+/// holds is. Both directions of that reading are stated, which channels the
+/// rungs to the literals: the literals fix the rungs, and the rungs fix the
+/// literals. Asking the rungs to start raised and end lowered is then what
+/// turns at most one into exactly one, rather than a clause over the literals.
+///
+/// This costs `n + 1` auxiliary decisions and `4n` clauses, against the
+/// `n(n-1)/2` clauses and no auxiliary decision of stating every pair. It
+/// matches the ladder that pindakaas encodes a `CardinalityOne` with, including
+/// the two rungs that `exactly` fixes rather than leaves out.
+fn ladder(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	exactly: bool,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	let rungs = slv.new_bool_decisions(lits.len() + 1);
+	if exactly {
+		slv.add_clause(reif.clause([rungs[0]]))?;
+		slv.add_clause(reif.clause([!rungs[lits.len()]]))?;
+	}
+	for (i, &lit) in lits.iter().enumerate() {
+		let (below, rung) = (rungs[i], rungs[i + 1]);
+		slv.add_clause(reif.clause([!rung, below]))?;
+		slv.add_clause(reif.clause([!lit, below]))?;
+		slv.add_clause(reif.clause([!lit, !rung]))?;
+		slv.add_clause(reif.clause([!below, rung, lit]))?;
+	}
+	Ok(())
 }
 
 /// Two runs sorted greatest first, joined into one, by Batcher's odd-even
