@@ -46,14 +46,17 @@ pub(crate) enum Reified {
 	Plain,
 }
 
-/// Encode that at most `k` literals in `lits` hold, using a sorting network.
+/// Encode that at most `k` literals in `lits` hold, using a cardinality
+/// network.
 ///
-/// The network's outputs are the literals sorted greatest first, so its `k`th
-/// output holds exactly when `k + 1` literals do, and refusing that output is
-/// the constraint. Only one direction of the network is stated: the literals
-/// force the outputs up and nothing forces them down, so an output is refused
-/// only where the literals raise it, and no clause needs to read an input back
-/// off an output.
+/// The network's outputs are the greatest of the literals sorted greatest
+/// first, so its `k`th output holds exactly when `k + 1` literals do, and
+/// refusing that output is the constraint. A cardinality network is a sorting
+/// network that never sorts further than that output has to be read from.
+///
+/// Only one direction of the network is stated: the literals force the outputs
+/// up and nothing forces them down, so an output is refused only where the
+/// literals raise it, and no clause needs to read an input back off an output.
 ///
 /// Only that refusal is conditional on the reification. The rest of the network
 /// defines its outputs from its inputs, and raising every output satisfies all
@@ -67,13 +70,25 @@ pub(crate) fn at_most_k(
 	if k >= lits.len() {
 		return Ok(());
 	}
-	// The network joins runs of equal length, so its width is rounded up to a
-	// power of two with literals that cannot hold, which the comparators fold
-	// back out. Only the outputs up to the bound are asked for.
+	// The literals are taken in blocks just wide enough to read the bound off,
+	// each sorted in full, and the blocks are then folded together. A merge
+	// keeps only as many outputs as a block is wide, which is sound because the
+	// `i`th greatest of the whole lies at position `i` or earlier within
+	// whichever block it came from, and `i` never reaches the width.
+	//
+	// The width is a power of two so that every merge joins two runs of equal
+	// length, and the last block is padded with literals that cannot hold,
+	// which the comparators fold back out.
+	let width = (k + 1).next_power_of_two();
 	let mut padded = lits.to_vec();
-	padded.resize(lits.len().next_power_of_two(), false.into());
-	let out = sorted(slv, &padded, (k + 1).next_power_of_two())?;
-	slv.add_clause(reif.clause([!out[k]]))
+	padded.resize(lits.len().next_multiple_of(width), false.into());
+	let mut run = sorted(slv, &padded[..width])?;
+	for block in padded[width..].chunks(width) {
+		let block = sorted(slv, block)?;
+		run = simplified_merge(slv, &run, &block)?;
+		run.truncate(width);
+	}
+	slv.add_clause(reif.clause([!run[k]]))
 }
 
 /// Encode that at most one literal in `lits` holds, using a ladder of
@@ -265,27 +280,48 @@ fn merged(
 	Ok(out)
 }
 
-/// The greatest `limit` of `lits`, sorted greatest first.
+/// Two runs sorted greatest first, joined into one that is only long enough to
+/// carry one place past either of them.
+fn simplified_merge(
+	slv: &mut LoweringContext<'_>,
+	a: &[solver::View<bool>],
+	b: &[solver::View<bool>],
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
+	if let (&[a], &[b]) = (a, b) {
+		let (hi, lo) = compared(slv, a, b)?;
+		return Ok(vec![hi, lo]);
+	}
+	let every_other = |run: &[solver::View<bool>], from: usize| {
+		run.iter().skip(from).step_by(2).copied().collect_vec()
+	};
+	let evens = simplified_merge(slv, &every_other(a, 0), &every_other(b, 0))?;
+	let odds = simplified_merge(slv, &every_other(a, 1), &every_other(b, 1))?;
+	let mut out = Vec::with_capacity(a.len() + 1);
+	out.push(evens[0]);
+	for (&x, &y) in evens[1..].iter().zip(&odds) {
+		let (hi, lo) = compared(slv, x, y)?;
+		out.push(hi);
+		out.push(lo);
+	}
+	Ok(out)
+}
+
+/// The literals of `lits` sorted greatest first.
 ///
-/// Both `lits.len()` and `limit` are powers of two, so every merge below joins
-/// two runs of equal length, and the result holds `min(lits.len(), limit)`
-/// literals. Dropping all but the first `limit` of a half is sound because the
-/// `i`th greatest of the whole lies at position `i` or earlier within whichever
-/// half it came from.
+/// `lits.len()` is a power of two, so every merge below joins two runs of equal
+/// length.
 fn sorted(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
-	limit: usize,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	if lits.len() < 2 {
 		return Ok(lits.to_vec());
 	}
 	let (left, right) = lits.split_at(lits.len() / 2);
-	let left = sorted(slv, left, limit)?;
-	let right = sorted(slv, right, limit)?;
-	let mut out = merged(slv, &left, &right)?;
-	out.truncate(limit);
-	Ok(out)
+	let left = sorted(slv, left)?;
+	let right = sorted(slv, right)?;
+	merged(slv, &left, &right)
 }
 
 /// The sums a run of weighted literals can reach, each with the decision that

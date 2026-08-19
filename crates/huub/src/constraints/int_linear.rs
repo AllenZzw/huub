@@ -2558,6 +2558,79 @@ mod tests {
 		);
 	}
 
+	/// Nine literals bounded at two fill three blocks of the cardinality
+	/// network, so a merge is asked to take a run that an earlier merge already
+	/// cut short, which is where a wrong cut would compound rather than show up
+	/// once.
+	#[test]
+	fn test_encode_cardinality_le_three_blocks() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		let g = prb.new_bool_decision();
+		let h = prb.new_bool_decision();
+		let i = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1 + g * 1 + h * 1 + i * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f, g, h, i],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false, false, false, false, false
+    false, false, false, false, false, false, false, false, true
+    false, false, false, false, false, false, false, true, false
+    false, false, false, false, false, false, false, true, true
+    false, false, false, false, false, false, true, false, false
+    false, false, false, false, false, false, true, false, true
+    false, false, false, false, false, false, true, true, false
+    false, false, false, false, false, true, false, false, false
+    false, false, false, false, false, true, false, false, true
+    false, false, false, false, false, true, false, true, false
+    false, false, false, false, false, true, true, false, false
+    false, false, false, false, true, false, false, false, false
+    false, false, false, false, true, false, false, false, true
+    false, false, false, false, true, false, false, true, false
+    false, false, false, false, true, false, true, false, false
+    false, false, false, false, true, true, false, false, false
+    false, false, false, true, false, false, false, false, false
+    false, false, false, true, false, false, false, false, true
+    false, false, false, true, false, false, false, true, false
+    false, false, false, true, false, false, true, false, false
+    false, false, false, true, false, true, false, false, false
+    false, false, false, true, true, false, false, false, false
+    false, false, true, false, false, false, false, false, false
+    false, false, true, false, false, false, false, false, true
+    false, false, true, false, false, false, false, true, false
+    false, false, true, false, false, false, true, false, false
+    false, false, true, false, false, true, false, false, false
+    false, false, true, false, true, false, false, false, false
+    false, false, true, true, false, false, false, false, false
+    false, true, false, false, false, false, false, false, false
+    false, true, false, false, false, false, false, false, true
+    false, true, false, false, false, false, false, true, false
+    false, true, false, false, false, false, true, false, false
+    false, true, false, false, false, true, false, false, false
+    false, true, false, false, true, false, false, false, false
+    false, true, false, true, false, false, false, false, false
+    false, true, true, false, false, false, false, false, false
+    true, false, false, false, false, false, false, false, false
+    true, false, false, false, false, false, false, false, true
+    true, false, false, false, false, false, false, true, false
+    true, false, false, false, false, false, true, false, false
+    true, false, false, false, false, true, false, false, false
+    true, false, false, false, true, false, false, false, false
+    true, false, false, true, false, false, false, false, false
+    true, false, true, false, false, false, false, false, false
+    true, true, false, false, false, false, false, false, false"#]],
+		);
+	}
+
 	/// A bound well below the width leaves the network asking for fewer outputs
 	/// than a half of it produces, which is the case that drops the rest.
 	#[test]

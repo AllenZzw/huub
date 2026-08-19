@@ -76,7 +76,7 @@ pub enum EncodeLevel {
 	Degenerate,
 	/// Additionally encode the at-most-one family using a ladder encoding.
 	AtMostOne,
-	/// Additionally encode cardinality constraints using a sorting network.
+	/// Additionally encode cardinality constraints using a cardinality network.
 	Cardinality,
 	/// Additionally encode pseudo-Boolean constraints using a generalized
 	/// totalizer.
