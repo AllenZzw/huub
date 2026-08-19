@@ -61,7 +61,7 @@ enum BoolShape {
 	/// `k = 1` under `=`: exactly one literal is true.
 	ExactlyOne,
 	/// A literal count the sum is forbidden to take, under `!=`.
-	NotExactlyK,
+	NotEqK,
 	/// The scales differ, so the constraint weighs its literals rather than
 	/// counting them.
 	PseudoBoolean,
@@ -377,7 +377,7 @@ fn bool_shape(
 		return Some(if !(0..=n).contains(&k) {
 			(BoolShape::Trivial, k)
 		} else {
-			(BoolShape::NotExactlyK, k)
+			(BoolShape::NotEqK, k)
 		});
 	}
 
@@ -1155,9 +1155,6 @@ where
 					(Some([e0, e1]), Some(r)) => {
 						slv.add_clause([!r, e0])?;
 						slv.add_clause([!r, e1])?;
-						// The conjunction is the whole constraint, so it implies the
-						// reification as well as following from it. This is the one
-						// shape whose converse costs a single clause.
 						if full_reif {
 							slv.add_clause([!e0, !e1, r])
 						} else {
@@ -1193,10 +1190,6 @@ where
 				unreachable!("a unique solution is only sought for `=` and `!=`")
 			};
 		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
-			// Every term ranges over at most two values, so the constraint counts
-			// or weighs literals. Each arm records its shape and then encodes it,
-			// returning only when it has, so that a shape left unencoded still
-			// reaches the propagators below.
 			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
 			let ladder = slv.encode_level() >= EncodeLevel::AtMostOne;
 			let reif = encode::Reified::new(r, full_reif);
@@ -1229,8 +1222,6 @@ where
 				}
 				BoolShape::AllButOne => {
 					census::record(slv, self, &terms, "bool-allbutone");
-					// Exactly one literal is false, which is the exactly-one
-					// shape over the negated literals.
 					if ladder && let Some(fwd) = reif.forward() {
 						let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
 						return encode::exactly_one(slv, &lits, fwd);
@@ -1238,10 +1229,6 @@ where
 				}
 				BoolShape::ExactlyOne => {
 					census::record(slv, self, &terms, "bool-exactly-one");
-					// A pair is an exclusive or, which costs no auxiliary
-					// decision and is therefore encoded a level before the
-					// ladder that a wider one takes. It is also the only width
-					// whose converse direction is cheap enough to state.
 					if encoding && (terms.len() == 2 || ladder) {
 						let lits = bool_lits(&terms);
 						match (lits.as_slice(), reif.forward()) {
@@ -1258,22 +1245,6 @@ where
 						return encode::at_most_one(slv, &lits, fwd);
 					}
 				}
-				BoolShape::Cardinality => {
-					census::record(slv, self, &terms, "bool-cardinality");
-					if slv.encode_level() >= EncodeLevel::Cardinality
-						&& let Some(fwd) = reif.forward()
-						&& let Ok(k) = usize::try_from(k)
-					{
-						let lits = bool_lits(&terms);
-						// An equality bounds how many literals may be false as
-						// well, which is the same shape over the negations.
-						if self.comparator == LinComparator::Equal {
-							let rest = lits.iter().map(|&l| !l).collect_vec();
-							encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
-						}
-						return encode::at_most_k(slv, &lits, k, fwd);
-					}
-				}
 				BoolShape::Clause => {
 					census::record(slv, self, &terms, "bool-clause");
 					if encoding {
@@ -1281,7 +1252,7 @@ where
 						return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
 					}
 				}
-				BoolShape::NotExactlyK => {
+				BoolShape::NotEqK => {
 					census::record(slv, self, &terms, "bool-not-exactly-k");
 					if encoding {
 						let lits = bool_lits(&terms);
@@ -1293,19 +1264,27 @@ where
 						}
 					}
 				}
+				BoolShape::Cardinality => {
+					census::record(slv, self, &terms, "bool-cardinality");
+					if slv.encode_level() >= EncodeLevel::Cardinality
+						&& let Some(fwd) = reif.forward()
+						&& let Ok(k) = usize::try_from(k)
+					{
+						let lits = bool_lits(&terms);
+						if self.comparator == LinComparator::Equal {
+							let rest = lits.iter().map(|&l| !l).collect_vec();
+							encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
+						}
+						return encode::at_most_k(slv, &lits, k, fwd);
+					}
+				}
 				BoolShape::PseudoBoolean => {
 					census::record(slv, self, &terms, "bool-pseudoboolean");
-					// A disequality is neither an upper bound nor a pair of
-					// them, so the totalizer cannot state it, and it keeps
-					// falling through. The census records none of those.
 					if slv.encode_level() >= EncodeLevel::PseudoBoolean
 						&& let Some(fwd) = reif.forward()
 						&& self.comparator != LinComparator::NotEqual
 					{
 						let (weighted, bound) = bool_weights(&terms, rhs.into());
-						// An equality bounds the weight the literals leave
-						// behind as well, which is the same shape over the
-						// negations.
 						if self.comparator == LinComparator::Equal {
 							let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
 							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
@@ -1998,7 +1977,7 @@ mod tests {
 		// A disequality forbids one count, unless the sum cannot reach it.
 		assert_eq!(
 			bool_shape(NotEqual, 2, &three),
-			Some((BoolShape::NotExactlyK, 2))
+			Some((BoolShape::NotEqK, 2))
 		);
 		assert_eq!(
 			bool_shape(NotEqual, 4, &three),
