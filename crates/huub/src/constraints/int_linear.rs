@@ -249,6 +249,59 @@ fn bezout(a: DoubleIntVal, b: DoubleIntVal) -> (DoubleIntVal, DoubleIntVal) {
 	}
 }
 
+/// A Boolean count and the integer term it is stated against, as
+/// `count(lits) + term ⋈ rhs`.
+///
+/// Returns [`None`] unless the constraint has at least two Boolean terms of
+/// unit scale, exactly one integer term, and a comparator this shape is stated
+/// with. A Boolean scale is always positive, so a unit scale is the whole of
+/// what makes the sum a count: the literals then step it by one, which is the
+/// step an order literal on the integer term can follow. A wider scale steps
+/// the sum past values the term may still take, and no order literal names
+/// that.
+///
+/// The Boolean offsets are folded into the returned right-hand side. The
+/// integer term's own scale and offset are left alone, because every reader
+/// below goes through its view, where an order literal names a value of the
+/// term rather than of the decision beneath it.
+fn bool_count_shape(
+	terms: &[solver::View<IntVal>],
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+) -> Option<(Vec<solver::View<bool>>, solver::View<IntVal>, DoubleIntVal)> {
+	// A disequality names no bound to refuse, so the count cannot be read off a
+	// network at all, and the shape is not this one.
+	if comparator == LinComparator::NotEqual {
+		return None;
+	}
+	let mut lits = Vec::with_capacity(terms.len());
+	let mut count_rhs = rhs;
+	let mut term = None;
+	for t in terms {
+		match t.0 {
+			IntView::Bool(bv) => {
+				if bv.scale.get() != 1 {
+					return None;
+				}
+				count_rhs -= DoubleIntVal::from(bv.offset);
+				lits.push(bv.var.into());
+			}
+			// A second integer term leaves the count no single value to name.
+			IntView::Linear(_) => {
+				if term.replace(*t).is_some() {
+					return None;
+				}
+			}
+			// A constant is folded into the right-hand side during
+			// simplification, and one reaching here is not a term to count.
+			IntView::Const(_) => return None,
+		}
+	}
+	// A single literal is the difference-logic shape, which has its own arm.
+	(lits.len() >= 2).then_some(())?;
+	Some((lits, term?, count_rhs))
+}
+
 /// The literals of an all-Boolean constraint, in the order of its terms.
 ///
 /// Only the shape's own literal is taken, because the scale and the offset that
@@ -1304,6 +1357,8 @@ where
 					}
 				}
 			};
+		} else if bool_count_shape(&terms, self.comparator, rhs.into()).is_some() {
+			census::record(slv, self, &terms, "bool-count-int");
 		} else if let [t0, t1] = terms.as_slice()
 			&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
 			&& s0.abs() == 1
