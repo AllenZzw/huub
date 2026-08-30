@@ -70,24 +70,7 @@ pub(crate) fn at_most_k(
 	if k >= lits.len() {
 		return Ok(());
 	}
-	// The literals are taken in blocks just wide enough to read the bound off,
-	// each sorted in full, and the blocks are then folded together. A merge
-	// keeps only as many outputs as a block is wide, which is sound because the
-	// `i`th greatest of the whole lies at position `i` or earlier within
-	// whichever block it came from, and `i` never reaches the width.
-	//
-	// The width is a power of two so that every merge joins two runs of equal
-	// length, and the last block is padded with literals that cannot hold,
-	// which the comparators fold back out.
-	let width = (k + 1).next_power_of_two();
-	let mut padded = lits.to_vec();
-	padded.resize(lits.len().next_multiple_of(width), false.into());
-	let mut run = sorted(slv, &padded[..width])?;
-	for block in padded[width..].chunks(width) {
-		let block = sorted(slv, block)?;
-		run = simplified_merge(slv, &run, &block)?;
-		run.truncate(width);
-	}
+	let run = counted(slv, lits, k)?;
 	slv.add_clause(reif.clause([!run[k]]))
 }
 
@@ -174,6 +157,38 @@ pub(crate) fn conjunction(
 		slv.add_clause(lits.into_iter().map(|l| !l).chain([r]))?;
 	}
 	Ok(())
+}
+
+/// The literals sorted greatest first, far enough to read position `reads`.
+///
+/// Output `i` is raised by any `i + 1` of the literals holding and by nothing
+/// else. Only that one direction is stated, which is what lets every caller
+/// pair an output with a clause and leave it free where the literals do not
+/// reach it.
+fn counted(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	reads: usize,
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	// The literals are taken in blocks just wide enough to read the position
+	// off, each sorted in full, and the blocks are then folded together. A merge
+	// keeps only as many outputs as a block is wide, which is sound because the
+	// `i`th greatest of the whole lies at position `i` or earlier within
+	// whichever block it came from, and `i` never reaches the width.
+	//
+	// The width is a power of two so that every merge joins two runs of equal
+	// length, and the last block is padded with literals that cannot hold,
+	// which the comparators fold back out.
+	let width = (reads + 1).next_power_of_two();
+	let mut padded = lits.to_vec();
+	padded.resize(lits.len().next_multiple_of(width), false.into());
+	let mut run = sorted(slv, &padded[..width])?;
+	for block in padded[width..].chunks(width) {
+		let block = sorted(slv, block)?;
+		run = simplified_merge(slv, &run, &block)?;
+		run.truncate(width);
+	}
+	Ok(run)
 }
 
 /// Encode that at least one literal in `lits` holds.
