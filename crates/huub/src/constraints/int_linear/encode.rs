@@ -74,6 +74,40 @@ pub(crate) fn at_most_k(
 	slv.add_clause(reif.clause([!run[k]]))
 }
 
+/// Encode that at most as many literals in `lits` hold as a bound the caller
+/// names, where `at_least[i]` holds exactly when that bound is at least
+/// `i + 1`, and `floor` holds when it is at least zero.
+///
+/// The network raises its `i`th output for any `i + 1` of the literals and for
+/// nothing else, so pairing that output with `at_least[i]` states the bound
+/// where the literals reach it and states nothing where they do not. A bound
+/// the literals cannot reach needs no output of its own: `at_least` runs only
+/// as far as the greatest value the bound can take, and refusing the output
+/// beside it is what the caller passes a constant `false` for.
+///
+/// `floor` is separate because no output stands beside it: the count is never
+/// negative, so a bound that can be is refused outright rather than compared.
+pub(crate) fn at_most_named(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	at_least: &[solver::View<bool>],
+	floor: Option<solver::View<bool>>,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	debug_assert!(
+		!at_least.is_empty() && at_least.len() <= lits.len(),
+		"a named bound is read from one output per value it can take"
+	);
+	if let Some(floor) = floor {
+		slv.add_clause(reif.clause([floor]))?;
+	}
+	let run = counted(slv, lits, at_least.len() - 1)?;
+	for (i, &bound) in at_least.iter().enumerate() {
+		slv.add_clause(reif.clause([!run[i], bound]))?;
+	}
+	Ok(())
+}
+
 /// Encode that at most one literal in `lits` holds, using a ladder of
 /// auxiliary decisions.
 pub(crate) fn at_most_one(
