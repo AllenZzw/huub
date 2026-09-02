@@ -125,6 +125,7 @@ impl<'a> Cli<'a> {
 		let (mut slv, meta): (Solver, _) = match fzn
 			.lower()
 			.encode(self.encode.into())
+			.count_budget(self.count_budget)
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -433,6 +434,7 @@ impl From<CliEncodeLevel> for EncodeLevel {
 			CliEncodeLevel::Degenerate => EncodeLevel::Degenerate,
 			CliEncodeLevel::AtMostOne => EncodeLevel::AtMostOne,
 			CliEncodeLevel::Cardinality => EncodeLevel::Cardinality,
+			CliEncodeLevel::CardinalityInt => EncodeLevel::CardinalityInt,
 			CliEncodeLevel::PseudoBoolean => EncodeLevel::PseudoBoolean,
 		}
 	}
@@ -520,6 +522,7 @@ mod tests {
 		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
 
 		assert_eq!(EncodeLevel::from(cli.encode), Lowerer::DEFAULT_ENCODE);
+		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);
 		assert_eq!(cli.cadical.conditioning, Lowerer::DEFAULT_CONDITIONING);

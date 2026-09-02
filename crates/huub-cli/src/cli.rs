@@ -38,6 +38,8 @@ const CLI_SECTION_PROCESSING: &str = "Preprocessing/Inprocessing Options";
 const CLI_SECTION_SEARCH: &str = "Search Options";
 /// Default value for the `--cadical-conditioning` flag.
 const DEFAULT_CONDITIONING: bool = false;
+/// Default value for the `--count-budget` flag.
+const DEFAULT_COUNT_BUDGET: usize = 25_000_000;
 /// Default value for the `--cadical-inprocessing` flag.
 const DEFAULT_INPROCESSING: bool = false;
 /// Default value for the `--int-eager-limit` flag.
@@ -190,6 +192,10 @@ pub struct Cli<'a> {
 	/// levels before it encode.
 	#[arg(long, value_enum, value_name = "level", default_value_t = CliEncodeLevel::None, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode: CliEncodeLevel,
+	/// Total number of clauses that counting constraints may be encoded into,
+	/// after which the counts that follow are left to their propagators.
+	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
+	pub(crate) count_budget: usize,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -249,8 +255,12 @@ pub(crate) enum CliEncodeLevel {
 	Degenerate,
 	/// Additionally encode the at-most-one family using a ladder encoding.
 	AtMostOne,
-	/// Additionally encode cardinality constraints using a cardinality network.
+	/// Additionally encode the cardinality constraints whose bound is a
+	/// constant, using a cardinality network read in one direction.
 	Cardinality,
+	/// Additionally encode the cardinality constraints whose bound is a
+	/// decision, using a cardinality network read in both directions.
+	CardinalityInt,
 	/// Additionally encode pseudo-Boolean constraints using a generalized
 	/// totalizer.
 	PseudoBoolean,
@@ -346,6 +356,7 @@ impl<'a> Cli<'a> {
 			trace_target: self.trace_target,
 			no_trace_target: self.no_trace_target,
 			encode: self.encode,
+			count_budget: self.count_budget,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -400,6 +411,7 @@ impl Debug for Cli<'_> {
 			.field("trace_target", &self.trace_target)
 			.field("no_trace_target", &self.no_trace_target)
 			.field("encode", &self.encode)
+			.field("count_budget", &self.count_budget)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)
