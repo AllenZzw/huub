@@ -80,8 +80,12 @@ pub enum EncodeLevel {
 	Degenerate,
 	/// Additionally encode the at-most-one family using a ladder encoding.
 	AtMostOne,
-	/// Additionally encode cardinality constraints using a cardinality network.
+	/// Additionally encode the cardinality constraints whose bound is a
+	/// constant, using a cardinality network read in one direction.
 	Cardinality,
+	/// Additionally encode the cardinality constraints whose bound is a
+	/// decision, using a cardinality network read in both directions.
+	CardinalityInt,
 	/// Additionally encode pseudo-Boolean constraints using a generalized
 	/// totalizer.
 	PseudoBoolean,
@@ -970,6 +974,7 @@ impl<'a> LoweringContext<'a> {
 	) -> solver::View<T> {
 		self.map.get(self.slv, view)
 	}
+
 }
 
 impl ClauseDatabase for LoweringContext<'_> {

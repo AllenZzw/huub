@@ -46,34 +46,6 @@ pub(crate) enum Reified {
 	Plain,
 }
 
-/// Encode that at most `k` literals in `lits` hold, using a cardinality
-/// network.
-///
-/// The network's outputs are the greatest of the literals sorted greatest
-/// first, so its `k`th output holds exactly when `k + 1` literals do, and
-/// refusing that output is the constraint. A cardinality network is a sorting
-/// network that never sorts further than that output has to be read from.
-///
-/// Only one direction of the network is stated: the literals force the outputs
-/// up and nothing forces them down, so an output is refused only where the
-/// literals raise it, and no clause needs to read an input back off an output.
-///
-/// Only that refusal is conditional on the reification. The rest of the network
-/// defines its outputs from its inputs, and raising every output satisfies all
-/// of it, so stating it unconditionally constrains no literal.
-pub(crate) fn at_most_k(
-	slv: &mut LoweringContext<'_>,
-	lits: &[solver::View<bool>],
-	k: usize,
-	reif: Forward,
-) -> Result<(), LoweringError> {
-	if k >= lits.len() {
-		return Ok(());
-	}
-	let run = counted(slv, lits, k)?;
-	slv.add_clause(reif.clause([!run[k]]))
-}
-
 /// Encode that at most as many literals in `lits` hold as a bound that is a
 /// decision rather than a constant, given as the order literals that stand for
 /// its values: `at_least[i]` holds exactly when the bound is at least `i + 1`,
@@ -102,11 +74,39 @@ pub(crate) fn at_most_decision(
 	if let Some(floor) = floor {
 		slv.add_clause(reif.clause([floor]))?;
 	}
-	let run = counted(slv, lits, at_least.len() - 1)?;
+	let run = counted(slv, lits, at_least.len() - 1, false)?;
 	for (i, &bound) in at_least.iter().enumerate() {
 		slv.add_clause(reif.clause([!run[i], bound]))?;
 	}
 	Ok(())
+}
+
+/// Encode that at most `k` literals in `lits` hold, using a cardinality
+/// network.
+///
+/// The network's outputs are the greatest of the literals sorted greatest
+/// first, so its `k`th output holds exactly when `k + 1` literals do, and
+/// refusing that output is the constraint. A cardinality network is a sorting
+/// network that never sorts further than that output has to be read from.
+///
+/// Only one direction of the network is stated: the literals force the outputs
+/// up and nothing forces them down, so an output is refused only where the
+/// literals raise it, and no clause needs to read an input back off an output.
+///
+/// Only that refusal is conditional on the reification. The rest of the network
+/// defines its outputs from its inputs, and raising every output satisfies all
+/// of it, so stating it unconditionally constrains no literal.
+pub(crate) fn at_most_k(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	k: usize,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	if k >= lits.len() {
+		return Ok(());
+	}
+	let run = counted(slv, lits, k, false)?;
+	slv.add_clause(reif.clause([!run[k]]))
 }
 
 /// Encode that at most one literal in `lits` holds, using a ladder of
@@ -155,6 +155,7 @@ fn compared(
 	slv: &mut LoweringContext<'_>,
 	x: solver::View<bool>,
 	y: solver::View<bool>,
+	exact: bool,
 ) -> Result<(solver::View<bool>, solver::View<bool>), LoweringError> {
 	// A literal that cannot hold is the lesser of any pair, which is what keeps
 	// the padding that rounds the network up to a power of two nearly free.
@@ -171,6 +172,15 @@ fn compared(
 	slv.add_clause([!x, hi])?;
 	slv.add_clause([!y, hi])?;
 	slv.add_clause([!x, !y, lo])?;
+	// The converses lower the pair back onto the literals, which makes it the
+	// greater and the lesser rather than bounds on them. They cost three
+	// clauses and no decision, and only a reading that has to recover a literal
+	// from an output asks for them.
+	if exact {
+		slv.add_clause([!hi, x, y])?;
+		slv.add_clause([!lo, x])?;
+		slv.add_clause([!lo, y])?;
+	}
 	Ok((hi, lo))
 }
 
@@ -204,6 +214,7 @@ fn counted(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	reads: usize,
+	exact: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	// The literals are taken in blocks just wide enough to read the position
 	// off, each sorted in full, and the blocks are then folded together. A merge
@@ -217,10 +228,10 @@ fn counted(
 	let width = (reads + 1).next_power_of_two();
 	let mut padded = lits.to_vec();
 	padded.resize(lits.len().next_multiple_of(width), false.into());
-	let mut run = sorted(slv, &padded[..width])?;
+	let mut run = sorted(slv, &padded[..width], exact)?;
 	for block in padded[width..].chunks(width) {
-		let block = sorted(slv, block)?;
-		run = simplified_merge(slv, &run, &block)?;
+		let block = sorted(slv, block, exact)?;
+		run = simplified_merge(slv, &run, &block, exact)?;
 		run.truncate(width);
 	}
 	Ok(run)
@@ -242,6 +253,49 @@ pub(crate) fn disjunction(
 		for lit in lits {
 			slv.add_clause([!lit, r])?;
 		}
+	}
+	Ok(())
+}
+
+/// Encode that as many literals in `lits` hold as a bound that is a decision
+/// rather than a constant, given as the order literals that stand for its
+/// values: `at_least[i]` holds exactly when the bound is at least `i + 1`,
+/// `floor` holds when it is at least zero, and `cap` holds when it is past what
+/// the literals can reach.
+///
+/// The comparators state their converses here, so the network's `i`th output
+/// holds exactly when `i + 1` literals do and the bound can be read off it as
+/// well as onto it. One equivalence per value then states the whole equality,
+/// which is what lets this take one network where [`at_most_decision`] would
+/// take one per side: the converse of `count <= bound` is `n - count <= n -
+/// bound`, a bound of its own over the negated literals.
+///
+/// Two values of the bound are left for a clause rather than an equivalence,
+/// because no output stands beside either. `floor` refuses a bound below zero,
+/// which no count reaches from above, and `cap` refuses one past `lits.len()`,
+/// which no count reaches from below.
+pub(crate) fn equal_decision(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	at_least: &[solver::View<bool>],
+	floor: Option<solver::View<bool>>,
+	cap: Option<solver::View<bool>>,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	debug_assert!(
+		!at_least.is_empty() && at_least.len() <= lits.len(),
+		"a decision bound is read from one output per value it can take"
+	);
+	if let Some(floor) = floor {
+		slv.add_clause(reif.clause([floor]))?;
+	}
+	if let Some(cap) = cap {
+		slv.add_clause(reif.clause([!cap]))?;
+	}
+	let run = counted(slv, lits, at_least.len() - 1, true)?;
+	for (i, &bound) in at_least.iter().enumerate() {
+		slv.add_clause(reif.clause([!run[i], bound]))?;
+		slv.add_clause(reif.clause([run[i], !bound]))?;
 	}
 	Ok(())
 }
@@ -305,24 +359,25 @@ fn merged(
 	slv: &mut LoweringContext<'_>,
 	a: &[solver::View<bool>],
 	b: &[solver::View<bool>],
+	exact: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
 	if let (&[a], &[b]) = (a, b) {
-		let (hi, lo) = compared(slv, a, b)?;
+		let (hi, lo) = compared(slv, a, b, exact)?;
 		return Ok(vec![hi, lo]);
 	}
 	let every_other = |run: &[solver::View<bool>], from: usize| {
 		run.iter().skip(from).step_by(2).copied().collect_vec()
 	};
-	let evens = merged(slv, &every_other(a, 0), &every_other(b, 0))?;
-	let odds = merged(slv, &every_other(a, 1), &every_other(b, 1))?;
+	let evens = merged(slv, &every_other(a, 0), &every_other(b, 0), exact)?;
+	let odds = merged(slv, &every_other(a, 1), &every_other(b, 1), exact)?;
 	// The greatest of the whole is the greatest of the even positions, and the
 	// least is the least of the odd ones; each place in between is settled by
 	// one comparator.
 	let mut out = Vec::with_capacity(2 * a.len());
 	out.push(evens[0]);
 	for (&x, &y) in evens[1..].iter().zip(&odds) {
-		let (hi, lo) = compared(slv, x, y)?;
+		let (hi, lo) = compared(slv, x, y, exact)?;
 		out.push(hi);
 		out.push(lo);
 	}
@@ -336,21 +391,22 @@ fn simplified_merge(
 	slv: &mut LoweringContext<'_>,
 	a: &[solver::View<bool>],
 	b: &[solver::View<bool>],
+	exact: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
 	if let (&[a], &[b]) = (a, b) {
-		let (hi, lo) = compared(slv, a, b)?;
+		let (hi, lo) = compared(slv, a, b, exact)?;
 		return Ok(vec![hi, lo]);
 	}
 	let every_other = |run: &[solver::View<bool>], from: usize| {
 		run.iter().skip(from).step_by(2).copied().collect_vec()
 	};
-	let evens = simplified_merge(slv, &every_other(a, 0), &every_other(b, 0))?;
-	let odds = simplified_merge(slv, &every_other(a, 1), &every_other(b, 1))?;
+	let evens = simplified_merge(slv, &every_other(a, 0), &every_other(b, 0), exact)?;
+	let odds = simplified_merge(slv, &every_other(a, 1), &every_other(b, 1), exact)?;
 	let mut out = Vec::with_capacity(a.len() + 1);
 	out.push(evens[0]);
 	for (&x, &y) in evens[1..].iter().zip(&odds) {
-		let (hi, lo) = compared(slv, x, y)?;
+		let (hi, lo) = compared(slv, x, y, exact)?;
 		out.push(hi);
 		out.push(lo);
 	}
@@ -364,14 +420,15 @@ fn simplified_merge(
 fn sorted(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
+	exact: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	if lits.len() < 2 {
 		return Ok(lits.to_vec());
 	}
 	let (left, right) = lits.split_at(lits.len() / 2);
-	let left = sorted(slv, left)?;
-	let right = sorted(slv, right)?;
-	merged(slv, &left, &right)
+	let left = sorted(slv, left, exact)?;
+	let right = sorted(slv, right, exact)?;
+	merged(slv, &left, &right, exact)
 }
 
 /// The sums a run of weighted literals can reach, each with the decision that
@@ -498,3 +555,4 @@ impl Reified {
 		}
 	}
 }
+

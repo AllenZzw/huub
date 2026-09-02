@@ -498,6 +498,9 @@ fn encode_bool_count(
 	/// A bound read off `term`, as the order literals that stand for its
 	/// values, which is how a bound that is a decision rather than a constant
 	/// reaches an encoder.
+	///
+	/// The values are those of whichever reading of the constraint was taken,
+	/// so for the complement they are the values of `n - bound`.
 	struct DecisionBound {
 		/// `at_least[i]` holds exactly when the bound is at least `i + 1`. It
 		/// runs one place past the greatest value the bound takes, where the
@@ -507,71 +510,65 @@ fn encode_bool_count(
 		/// The literal that holds where the bound is not negative, needed only
 		/// where it can be, since no output of a network stands beside it.
 		floor: Option<solver::View<bool>>,
+		/// The literal that holds where the bound is past what the literals can
+		/// reach. No count follows a bound that no number of literals reaches,
+		/// so an equality refuses that bound outright rather than comparing it
+		/// against an output the network does not have.
+		cap: Option<solver::View<bool>>,
 	}
 
 	let n = lits.len();
 	let width = DoubleIntVal::try_from(n).expect("a term count fits in the double width");
 	let (min, max) = term.bounds(slv);
 
-	// Each value the bound takes is one order literal on the term, and the
-	// values it takes come from the term's own.
-	let decision_bound = |slv: &mut LoweringContext<'_>,
-	             hi: DoubleIntVal,
-	             lo: DoubleIntVal,
-	             value: &dyn Fn(DoubleIntVal) -> DoubleIntVal,
-	             negate: bool|
-	 -> Option<DecisionBound> {
-		let reach = usize::try_from(hi.saturating_add(1)).ok()?.min(n);
-		// A bound below one leaves every literal forced, which the degenerate
-		// shapes state without a network and this one has no output for.
-		if reach == 0 {
-			return None;
-		}
+	// The bound is `rhs - term`, whose `j`th value is `term <= rhs - j`, which
+	// is the negation of an order literal. Each value the bound takes is one
+	// such literal, and the values it takes come from the term's own.
+	let (hi, lo) = (rhs - DoubleIntVal::from(min), rhs - DoubleIntVal::from(max));
+	// A bound below one leaves every literal forced, which the degenerate
+	// shapes state without a network and this one has no output for.
+	let Some(reach) = usize::try_from(hi.saturating_add(1))
+		.ok()
+		.map(|reach| reach.min(n))
+		.filter(|&reach| reach > 0)
+	else {
+		return Ok(false);
+	};
+	let decision_bound = |slv: &mut LoweringContext<'_>| -> Option<DecisionBound> {
+		// The literal that holds exactly where the bound is at least `j`.
 		let lit = |slv: &mut LoweringContext<'_>, j: DoubleIntVal| {
-			let value = IntVal::try_from(value(j)).ok()?;
-			let lit = term.lit(slv, IntLitMeaning::GreaterEq(value));
-			Some(if negate { !lit } else { lit })
+			let value = IntVal::try_from(rhs - j + 1).ok()?;
+			Some(!term.lit(slv, IntLitMeaning::GreaterEq(value)))
 		};
 		let mut at_least = Vec::with_capacity(reach);
 		for i in 0..reach {
 			at_least.push(lit(slv, DoubleIntVal::try_from(i).ok()? + 1)?);
 		}
 		let floor = if lo < 0 { Some(lit(slv, 0)?) } else { None };
-		Some(DecisionBound { at_least, floor })
+		// Asking for a literal creates it, so the cap is asked for only where
+		// a reading that uses it meets a bound that can pass the literals.
+		let cap = if equality && hi > width {
+			Some(lit(slv, width + 1)?)
+		} else {
+			None
+		};
+		Some(DecisionBound {
+			at_least,
+			floor,
+			cap,
+		})
 	};
 
-	// `count <= rhs - term`, whose `j`th value is `term <= rhs - j`, which is
-	// the negation of an order literal.
-	let Some(upper) = decision_bound(
-		slv,
-		rhs - DoubleIntVal::from(min),
-		rhs - DoubleIntVal::from(max),
-		&|j| rhs - j + 1,
-		true,
-	) else {
+	let Some(bound) = decision_bound(slv) else {
 		return Ok(false);
 	};
-	// `count >= rhs - term` is `n - count <= n - rhs + term`: a bound on how
-	// many literals are false, whose `j`th value is `term >= rhs - n + j`.
-	let lower = if equality {
-		let Some(lower) = decision_bound(
-			slv,
-			width - rhs + DoubleIntVal::from(max),
-			width - rhs + DoubleIntVal::from(min),
-			&|j| rhs - width + j,
-			false,
-		) else {
-			return Ok(false);
-		};
-		Some(lower)
+	if equality {
+		// One network read in both directions states the whole equality. Read
+		// in one direction it would state `count <= bound` alone, and the
+		// converse would take a second network over the negated literals.
+		encode::equal_decision(slv, lits, &bound.at_least, bound.floor, bound.cap, reif)?;
 	} else {
-		None
-	};
-
-	encode::at_most_decision(slv, lits, &upper.at_least, upper.floor, reif)?;
-	if let Some(lower) = lower {
-		let rest = lits.iter().map(|&l| !l).collect_vec();
-		encode::at_most_decision(slv, &rest, &lower.at_least, lower.floor, reif)?;
+		encode::at_most_decision(slv, lits, &bound.at_least, bound.floor, reif)?;
 	}
 	Ok(true)
 }
@@ -1462,10 +1459,11 @@ where
 			bool_count_shape(&terms, self.comparator, rhs.into())
 		{
 			census::record(slv, self, &terms, "bool-count-int");
-			// The network reads the count in one direction only, so a converse
-			// the constraint asks for is left to the propagators, as it is for
-			// every other counting shape.
-			if slv.encode_level() >= EncodeLevel::Cardinality
+			// A bound that is a decision rather than a constant is its own
+			// level, because reading a network in both directions is its own
+			// encoding. A fully reified constraint is still left to the
+			// propagators, as it is for every other counting shape.
+			if slv.encode_level() >= EncodeLevel::CardinalityInt
 				&& let Some(fwd) = encode::Reified::new(r, full_reif).forward()
 				&& encode_bool_count(
 					slv,
@@ -2041,8 +2039,8 @@ mod tests {
 		IntVal,
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator,
-			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape, gcd,
-			normalize_rhs, unique_assignment,
+			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape,
+			gcd, normalize_rhs, unique_assignment,
 		},
 		lower::EncodeLevel,
 		model::{Model, deserialize::AnyView as ModelView, view::View},
@@ -2480,6 +2478,97 @@ mod tests {
     false, true, false, false, false
     true, false, false, false, false"#]],
 		);
+	}
+
+	/// Every count into a decision that fits in a small enumeration, checked
+	/// against the propagators over the shapes of bound the encoding
+	/// distinguishes: one the literals cannot reach, one they exactly reach,
+	/// one past them, and one that can be negative.
+	///
+	/// The widths up to `n` leave the network one sorted block, and the narrow
+	/// bounds over more literals leave it several folded together by the
+	/// truncated merge, which is the only place a two-way reading could lose a
+	/// position.
+	#[test]
+	fn test_encode_bool_count_matches_propagators() {
+		let solutions = |n: usize, lo: IntVal, hi: IntVal, reified: bool, level: EncodeLevel| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			let y = prb.new_int_decision(lo..=hi);
+			let sum = lits[2..]
+				.iter()
+				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+			vars.push(ModelView::from(y));
+			let posted = if reified {
+				let r = prb.new_bool_decision();
+				vars.push(ModelView::from(r));
+				prb.linear(sum).eq(y).implied_by(r).post()
+			} else {
+				prb.linear(sum).eq(y).post()
+			};
+			// A model the builder already refuses has no solutions to compare,
+			// and it refuses it before either level is reached.
+			if posted.is_err() {
+				return None;
+			}
+			let Ok((mut slv, map)): Result<(Solver, _), _> = prb.lower().encode(level).to_solver()
+			else {
+				return None;
+			};
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			Some(solns)
+		};
+		// A half-reified constraint that does not hold leaves every literal
+		// free, so its enumeration is the whole cube and only the widths that
+		// stay small are asked for it.
+		let cases = (2..=8)
+			.flat_map(|n| {
+				let v = IntVal::try_from(n).unwrap();
+				[
+					(0, v),
+					(0, v + 3),
+					(-2, v + 2),
+					(0, 0),
+					(v, v),
+					(1, 2),
+					(2, v),
+					(-3, -1),
+					(v + 1, v + 4),
+				]
+				.map(|(lo, hi)| (n, lo, hi, true))
+			})
+			.chain(
+				[9_usize, 12, 17]
+					.into_iter()
+					.flat_map(|n| [(0, 2), (1, 2), (0, 3)].map(|(lo, hi)| (n, lo, hi, false))),
+			);
+		for (n, lo, hi, reify) in cases {
+			if lo > hi {
+				continue;
+			}
+			for reified in [false, true] {
+				if reified && !reify {
+					continue;
+				}
+				assert_eq!(
+					solutions(n, lo, hi, reified, EncodeLevel::None),
+					solutions(n, lo, hi, reified, EncodeLevel::CardinalityInt),
+					"n = {n}, y in {lo}..={hi}, reified = {reified}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -2976,7 +3065,7 @@ mod tests {
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::Cardinality,
+			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, false, true, 1
@@ -3010,7 +3099,7 @@ mod tests {
 				ModelView::from(y),
 				ModelView::from(r),
 			],
-			EncodeLevel::Cardinality,
+			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, 0, false
     false, false, 0, true
@@ -3048,7 +3137,7 @@ mod tests {
 				ModelView::from(d),
 				ModelView::from(y),
 			],
-			EncodeLevel::Cardinality,
+			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, true, 1
     false, false, true, false, 1
@@ -3083,7 +3172,7 @@ mod tests {
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::Cardinality,
+			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, true, true, 1
@@ -3109,7 +3198,7 @@ mod tests {
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::Cardinality,
+			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, false, false, 1
@@ -3205,7 +3294,7 @@ mod tests {
 										n,
 										rhs,
 										equality,
-										EncodeLevel::Cardinality
+										EncodeLevel::CardinalityInt
 									),
 									"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
 								);
@@ -3215,6 +3304,34 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// The count into a decision belongs to its own level, so the level below
+	/// leaves it to a propagator and its own level takes the propagator away.
+	///
+	/// The solutions are the same either way, so the propagator count is what
+	/// separates the two: the arm replaces the pair of bounds propagators that
+	/// an unreified equality posts.
+	#[test]
+	fn test_encode_count_needs_its_own_level() {
+		let propagators = |level: EncodeLevel| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(4);
+			let y = prb.new_int_decision(0..=4);
+			let sum = lits[2..]
+				.iter()
+				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+			prb.linear(sum).eq(y).post().unwrap();
+			let (slv, _): (Solver, _) = prb.lower().encode(level).to_solver().unwrap();
+			slv.init_statistics().propagators
+		};
+		let below = propagators(EncodeLevel::Cardinality);
+		assert_eq!(
+			below - 2,
+			propagators(EncodeLevel::CardinalityInt),
+			"the arm should take away the two propagators of an unreified equality"
+		);
+		assert_eq!(below, propagators(EncodeLevel::AtMostOne));
 	}
 
 	/// A wider `ExactlyOne` costs an auxiliary decision, so it is not
