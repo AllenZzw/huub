@@ -566,6 +566,13 @@ fn encode_bool_count(
 	let Some((reach, complemented)) = count_reading(n, lo, hi, equality) else {
 		return Ok(false);
 	};
+	// Priced before the bound is read off the term, because reading it creates
+	// the order literals it is read as, which is part of what the budget
+	// refuses.
+	let clauses = encode::decision_clauses(n, reach, equality);
+	if !slv.count_clauses_fit(clauses) {
+		return Ok(false);
+	}
 	let decision_bound = |slv: &mut LoweringContext<'_>| -> Option<DecisionBound> {
 		// The literal that holds exactly where the bound is at least `j`.
 		let lit = |slv: &mut LoweringContext<'_>, j: DoubleIntVal| {
@@ -609,6 +616,7 @@ fn encode_bool_count(
 	let Some(bound) = decision_bound(slv) else {
 		return Ok(false);
 	};
+	slv.spend_count_clauses(clauses);
 	let negated = complemented.then(|| lits.iter().map(|&l| !l).collect_vec());
 	let lits = negated.as_deref().unwrap_or(lits);
 	if equality {
@@ -2089,7 +2097,7 @@ mod tests {
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator,
 			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape,
-			count_reading, gcd, normalize_rhs, unique_assignment,
+			count_reading, encode::decision_clauses, gcd, normalize_rhs, unique_assignment,
 		},
 		lower::EncodeLevel,
 		model::{Model, deserialize::AnyView as ModelView, view::View},
@@ -3122,6 +3130,71 @@ mod tests {
 				reading,
 				"n = {n}, bound in {lo}..={hi}, equality = {equality}"
 			);
+		}
+	}
+
+	/// The budget is spent over a whole lowering rather than held against one
+	/// constraint, so the counts a model states after it runs out are the ones
+	/// left to their propagators.
+	///
+	/// Each encoded count takes away the two bounds propagators that an
+	/// unreified equality posts, which is what says how many of the three
+	/// counts the budget reached. The solutions are the same however many that
+	/// is, since the propagators state what the network would have.
+	#[test]
+	fn test_encode_count_budget_is_cumulative() {
+		const COUNTS: usize = 3;
+		const WIDTH: usize = 3;
+
+		let one = decision_clauses(WIDTH, WIDTH, true);
+
+		let lower = |budget: usize| {
+			let mut prb = Model::default();
+			let mut vars = Vec::new();
+			for _ in 0..COUNTS {
+				let lits = prb.new_bool_decisions(WIDTH);
+				let y = prb.new_int_decision(0..=IntVal::try_from(WIDTH).unwrap());
+				let sum = lits[2..]
+					.iter()
+					.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+				prb.linear(sum).eq(y).post().unwrap();
+				vars.extend(lits.iter().map(|&l| ModelView::from(l)));
+				vars.push(ModelView::from(y));
+			}
+			let (mut slv, map): (Solver, _) = prb
+				.lower()
+				.encode(EncodeLevel::CardinalityInt)
+				.count_budget(budget)
+				.to_solver()
+				.unwrap();
+			let propagators = slv.init_statistics().propagators;
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			(propagators, solns)
+		};
+
+		// A budget below the price of one count reaches none of them, and is
+		// the propagator count the others are read against.
+		let (unencoded, expected) = lower(one - 1);
+		for encoded in 1..=COUNTS {
+			let (propagators, solns) = lower(encoded * one);
+			assert_eq!(
+				unencoded - 2 * encoded,
+				propagators,
+				"a budget of {} clauses should reach {encoded} of the {COUNTS} counts",
+				encoded * one
+			);
+			assert_eq!(expected, solns, "encoded = {encoded}");
 		}
 	}
 

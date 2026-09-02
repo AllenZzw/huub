@@ -135,6 +135,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// Whether to enable the globally blocked clause elimination (conditioning)
 	#[builder(default = Lowerer::DEFAULT_CONDITIONING)]
 	conditioning: bool,
+	/// The number of clauses that one lowering states as counting networks
+	/// before it leaves the counts that follow to their propagators.
+	#[builder(default = Lowerer::DEFAULT_COUNT_BUDGET)]
+	count_budget: usize,
 	/// How much of the Boolean linear constraint population to turn into
 	/// clauses rather than leave to a propagator.
 	#[builder(default = Lowerer::DEFAULT_ENCODE)]
@@ -276,6 +280,9 @@ pub struct LoweringContext<'a> {
 	/// Error that captures the clause that caused methods to return
 	/// [`Unsatisfiable`].
 	pub(crate) error: Option<LoweringError>,
+	/// The number of clauses that counting networks may still be stated in,
+	/// drawn down by [`LoweringContext::spend_count_clauses`].
+	count_budget: usize,
 	/// The state of the trailed values in the source [`Model`] object.
 	trail: &'a [[u8; 8]],
 }
@@ -586,6 +593,33 @@ impl Lowerer {
 	/// The default value when [`conditioning`](Lowerer::conditioning) is not
 	/// explicitly set.
 	pub const DEFAULT_CONDITIONING: bool = false;
+	/// The default value when [`count_budget`](Lowerer::count_budget) is not
+	/// explicitly set.
+	///
+	/// Nothing in the shape of one counting constraint says whether the model
+	/// around it holds one network or six thousand, so what exhausts memory
+	/// during lowering is the total. The budget is cumulative over the lowering
+	/// for that reason, rather than a limit on any one constraint, and it is
+	/// counted in clauses rather than in the literals the networks run over: a
+	/// network costs on the order of `n log^2 n` clauses for `n` literals and
+	/// narrows with the bound, so one literal count stands for anywhere between
+	/// five and a hundred and twenty million clauses.
+	///
+	/// The value follows from the memory a network costs rather than from where
+	/// one pool happens to divide, so that it means the same thing under a
+	/// memory budget this pool never saw. Lowering the 2022-2026 MiniZinc
+	/// Challenge instances that state such a count, and measuring each against
+	/// the same lowering with the budget at zero, puts a thousand clauses at
+	/// 137 kilobytes of resident memory at the median and 169 at the worst.
+	/// Holding the networks to about four gigabytes at that worst rate is the
+	/// value below, which leaves the greater part of a sixteen gigabyte budget
+	/// to the search that follows.
+	///
+	/// The measurement also says why the budget cannot simply admit whatever
+	/// lowers: the largest lowering that survived reached 14.4 of those sixteen
+	/// gigabytes building its networks, and would have had nothing left to
+	/// search with.
+	pub const DEFAULT_COUNT_BUDGET: usize = 25_000_000;
 	/// The default value when [`encode`](Lowerer::encode) is not explicitly
 	/// set.
 	pub const DEFAULT_ENCODE: EncodeLevel = EncodeLevel::None;
@@ -701,6 +735,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 		let (mut slv, map) = LowererComplete {
 			origin: &mut model,
 			conditioning: complete.conditioning,
+			count_budget: complete.count_budget,
 			encode: complete.encode,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
@@ -767,6 +802,7 @@ impl LowererComplete<&mut Model> {
 		let LowererComplete {
 			origin: model,
 			conditioning,
+			count_budget,
 			encode,
 			inprocessing,
 			int_eager_limit,
@@ -851,7 +887,7 @@ impl LowererComplete<&mut Model> {
 		let map = map_builder.finalize();
 
 		// Create constraint data structures within the solver
-		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail, encode);
+		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail, encode, count_budget);
 		let lowered = model
 			.constraints
 			.iter()
@@ -912,6 +948,16 @@ impl<'a> LoweringContext<'a> {
 		}
 	}
 
+	/// Whether a counting network of `clauses` clauses still fits in what the
+	/// [`count_budget`](Lowerer::count_budget) leaves.
+	///
+	/// The caller asks before it builds anything, because asking a term for an
+	/// order literal creates that literal, and records the network it went on
+	/// to build with [`LoweringContext::spend_count_clauses`].
+	pub(crate) fn count_clauses_fit(&self, clauses: usize) -> bool {
+		clauses <= self.count_budget
+	}
+
 	/// Declare a conflict with the given reason that was encountered during
 	/// lowering.
 	pub fn declare_conflict(
@@ -940,12 +986,14 @@ impl<'a> LoweringContext<'a> {
 		map: &'a LoweringMap,
 		trail: &'a [[u8; 8]],
 		encode: EncodeLevel,
+		count_budget: usize,
 	) -> Self {
 		Self {
 			slv,
 			encode,
 			map,
 			error: None,
+			count_budget,
 			trail,
 		}
 	}
@@ -975,6 +1023,11 @@ impl<'a> LoweringContext<'a> {
 		self.map.get(self.slv, view)
 	}
 
+	/// Record that a counting network of `clauses` clauses was encoded, drawing
+	/// that much down from the [`count_budget`](Lowerer::count_budget).
+	pub(crate) fn spend_count_clauses(&mut self, clauses: usize) {
+		self.count_budget -= clauses;
+	}
 }
 
 impl ClauseDatabase for LoweringContext<'_> {

@@ -237,6 +237,34 @@ fn counted(
 	Ok(run)
 }
 
+/// An upper bound on the clauses that [`equal_decision`] or
+/// [`at_most_decision`] states over `n` literals for a bound that takes `reach`
+/// values, without building any of them.
+pub(crate) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize {
+	let width = reach.next_power_of_two();
+	// The number of merge stages a Batcher network of this width takes.
+	let stages = width.trailing_zeros() as usize;
+	let blocks = n.div_ceil(width);
+	// Sorting `width` literals takes `(k^2 - k + 4) * 2^(k - 2) - 1`
+	// comparators, and merging two sorted runs of that length and keeping the
+	// greater half takes `width * (k + 2) / 2`.
+	let sort = (stages * stages - stages + 4) * width / 4 - 1;
+	let merge = width * (stages + 2) / 2;
+	let comparators = blocks
+		.saturating_mul(sort)
+		.saturating_add((blocks - 1).saturating_mul(merge));
+	// Every comparator states three clauses, and three more where the reading
+	// has to recover a literal from an output. Each value the bound takes is
+	// then channelled onto the output beside it, in one clause per value or in
+	// two where the channelling runs both ways, and the floor and the cap are
+	// a unit clause each.
+	let (per_comparator, per_value) = if equality { (6, 2) } else { (3, 1) };
+	comparators
+		.saturating_mul(per_comparator)
+		.saturating_add(reach.saturating_mul(per_value))
+		.saturating_add(2)
+}
+
 /// Encode that at least one literal in `lits` holds.
 ///
 /// An empty `lits` cannot hold, so it is a conflict when the constraint is
@@ -556,3 +584,98 @@ impl Reified {
 	}
 }
 
+#[cfg(test)]
+mod tests {
+	use itertools::Itertools;
+
+	use crate::constraints::int_linear::encode::decision_clauses;
+
+	/// The comparators that [`counted`] writes for `n` literals and a bound of
+	/// `reach` values, counted over the same recursion the encoder takes and
+	/// so to be kept in step with it.
+	///
+	/// A wire is `true` where a literal could hold. The padding cannot, and a
+	/// comparator with such an input is the one [`compared`] folds away, which
+	/// is what the closed form of [`decision_clauses`] cannot see.
+	fn comparators(n: usize, reach: usize) -> usize {
+		fn compared(x: bool, y: bool, count: &mut usize) -> (bool, bool) {
+			if !x {
+				return (y, false);
+			}
+			if !y {
+				return (x, false);
+			}
+			*count += 1;
+			(true, true)
+		}
+		fn merge(a: &[bool], b: &[bool], count: &mut usize, truncated: bool) -> Vec<bool> {
+			if let (&[a], &[b]) = (a, b) {
+				let (hi, lo) = compared(a, b, count);
+				return vec![hi, lo];
+			}
+			let every_other =
+				|run: &[bool], from: usize| run.iter().skip(from).step_by(2).copied().collect_vec();
+			let even = merge(&every_other(a, 0), &every_other(b, 0), count, truncated);
+			let odd = merge(&every_other(a, 1), &every_other(b, 1), count, truncated);
+			let mut out = vec![even[0]];
+			for (&x, &y) in even[1..].iter().zip(odd.iter()) {
+				let (hi, lo) = compared(x, y, count);
+				out.push(hi);
+				out.push(lo);
+			}
+			if !truncated {
+				out.push(*odd.last().unwrap());
+			}
+			out
+		}
+		fn sorted(wires: &[bool], count: &mut usize) -> Vec<bool> {
+			if wires.len() < 2 {
+				return wires.to_vec();
+			}
+			let half = wires.len() / 2;
+			let (a, b) = (sorted(&wires[..half], count), sorted(&wires[half..], count));
+			merge(&a, &b, count, false)
+		}
+
+		let width = reach.next_power_of_two();
+		let mut padded = vec![true; n];
+		padded.resize(n.next_multiple_of(width), false);
+		let mut count = 0;
+		let mut run = sorted(&padded[..width], &mut count);
+		for block in padded[width..].chunks(width) {
+			let block = sorted(block, &mut count);
+			run = merge(&run, &block, &mut count, true);
+			run.truncate(width);
+		}
+		count
+	}
+
+	/// A budget that under-prices a network lets through a lowering that cannot
+	/// finish, so [`decision_clauses`] has to be an over-estimate and never the
+	/// other way about.
+	///
+	/// It is reached exactly where every block is full, and is loose where the
+	/// reach sits just past a power of two and leaves a block mostly padding.
+	#[test]
+	fn test_decision_clauses_never_under_prices_the_network() {
+		for n in 1..=66_usize {
+			for reach in 1..=n {
+				let written = comparators(n, reach);
+				for (equality, per_comparator, per_value) in [(true, 6, 2), (false, 3, 1)] {
+					let actual = written * per_comparator + reach * per_value + 2;
+					assert!(
+						decision_clauses(n, reach, equality) >= actual,
+						"n = {n}, reach = {reach}, equality = {equality}"
+					);
+				}
+				if n % reach.next_power_of_two() == 0 {
+					assert_eq!(
+						decision_clauses(n, reach, true),
+						written * 6 + reach * 2 + 2,
+						"a network of full blocks is priced exactly: n = {n}, reach = {reach}"
+					);
+				}
+			}
+		}
+	}
+}
