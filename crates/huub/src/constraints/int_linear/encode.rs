@@ -74,9 +74,10 @@ pub(crate) fn at_most_k(
 	slv.add_clause(reif.clause([!run[k]]))
 }
 
-/// Encode that at most as many literals in `lits` hold as a bound the caller
-/// names, where `at_least[i]` holds exactly when that bound is at least
-/// `i + 1`, and `floor` holds when it is at least zero.
+/// Encode that at most as many literals in `lits` hold as a bound that is a
+/// decision rather than a constant, given as the order literals that stand for
+/// its values: `at_least[i]` holds exactly when the bound is at least `i + 1`,
+/// and `floor` holds when it is at least zero.
 ///
 /// The network raises its `i`th output for any `i + 1` of the literals and for
 /// nothing else, so pairing that output with `at_least[i]` states the bound
@@ -87,7 +88,7 @@ pub(crate) fn at_most_k(
 ///
 /// `floor` is separate because no output stands beside it: the count is never
 /// negative, so a bound that can be is refused outright rather than compared.
-pub(crate) fn at_most_named(
+pub(crate) fn at_most_decision(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	at_least: &[solver::View<bool>],
@@ -96,7 +97,7 @@ pub(crate) fn at_most_named(
 ) -> Result<(), LoweringError> {
 	debug_assert!(
 		!at_least.is_empty() && at_least.len() <= lits.len(),
-		"a named bound is read from one output per value it can take"
+		"a decision bound is read from one output per value it can take"
 	);
 	if let Some(floor) = floor {
 		slv.add_clause(reif.clause([floor]))?;

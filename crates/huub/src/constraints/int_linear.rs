@@ -495,8 +495,10 @@ fn encode_bool_count(
 	equality: bool,
 	reif: encode::Forward,
 ) -> Result<bool, LoweringError> {
-	/// A bound read off `term`, as the order literals that name its values.
-	struct Named {
+	/// A bound read off `term`, as the order literals that stand for its
+	/// values, which is how a bound that is a decision rather than a constant
+	/// reaches an encoder.
+	struct DecisionBound {
 		/// `at_least[i]` holds exactly when the bound is at least `i + 1`. It
 		/// runs one place past the greatest value the bound takes, where the
 		/// literal is the constant that turns the clause beside it into the
@@ -513,12 +515,12 @@ fn encode_bool_count(
 
 	// Each value the bound takes is one order literal on the term, and the
 	// values it takes come from the term's own.
-	let named = |slv: &mut LoweringContext<'_>,
+	let decision_bound = |slv: &mut LoweringContext<'_>,
 	             hi: DoubleIntVal,
 	             lo: DoubleIntVal,
 	             value: &dyn Fn(DoubleIntVal) -> DoubleIntVal,
 	             negate: bool|
-	 -> Option<Named> {
+	 -> Option<DecisionBound> {
 		let reach = usize::try_from(hi.saturating_add(1)).ok()?.min(n);
 		// A bound below one leaves every literal forced, which the degenerate
 		// shapes state without a network and this one has no output for.
@@ -535,12 +537,12 @@ fn encode_bool_count(
 			at_least.push(lit(slv, DoubleIntVal::try_from(i).ok()? + 1)?);
 		}
 		let floor = if lo < 0 { Some(lit(slv, 0)?) } else { None };
-		Some(Named { at_least, floor })
+		Some(DecisionBound { at_least, floor })
 	};
 
 	// `count <= rhs - term`, whose `j`th value is `term <= rhs - j`, which is
 	// the negation of an order literal.
-	let Some(upper) = named(
+	let Some(upper) = decision_bound(
 		slv,
 		rhs - DoubleIntVal::from(min),
 		rhs - DoubleIntVal::from(max),
@@ -552,7 +554,7 @@ fn encode_bool_count(
 	// `count >= rhs - term` is `n - count <= n - rhs + term`: a bound on how
 	// many literals are false, whose `j`th value is `term >= rhs - n + j`.
 	let lower = if equality {
-		let Some(lower) = named(
+		let Some(lower) = decision_bound(
 			slv,
 			width - rhs + DoubleIntVal::from(max),
 			width - rhs + DoubleIntVal::from(min),
@@ -566,10 +568,10 @@ fn encode_bool_count(
 		None
 	};
 
-	encode::at_most_named(slv, lits, &upper.at_least, upper.floor, reif)?;
+	encode::at_most_decision(slv, lits, &upper.at_least, upper.floor, reif)?;
 	if let Some(lower) = lower {
 		let rest = lits.iter().map(|&l| !l).collect_vec();
-		encode::at_most_named(slv, &rest, &lower.at_least, lower.floor, reif)?;
+		encode::at_most_decision(slv, &rest, &lower.at_least, lower.floor, reif)?;
 	}
 	Ok(true)
 }
