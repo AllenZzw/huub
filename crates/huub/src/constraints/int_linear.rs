@@ -475,6 +475,44 @@ fn bool_weights(
 	(weighted, rhs - offset)
 }
 
+/// The reading of `count(lits) = rhs - term` that the encoder takes, as how far
+/// it has to resolve its count and whether it counts the negated literals.
+///
+/// The bound is `rhs - term`, running over `lo..=hi`, and the reach is one past
+/// the greatest value it takes, which is what the network's width follows from.
+/// An equality states the same thing counted either way about, since
+/// `count(lits) = bound` is `count(!lits) = n - bound`, so a bound that sits
+/// high over its literals is a low one over their negations and the reading
+/// that resolves the fewer values has the narrower network.
+///
+/// Only the equality has the choice. The complement of `count <= bound` is
+/// `count >= n - bound`, which asks for an output to be forced up rather than
+/// refused, and a network that states only the one direction has nothing to
+/// force it with.
+///
+/// [`None`] where a bound below one leaves every literal forced, which the
+/// degenerate shapes state without a network and this one has no output for.
+fn count_reading(
+	n: usize,
+	lo: DoubleIntVal,
+	hi: DoubleIntVal,
+	equality: bool,
+) -> Option<(usize, bool)> {
+	let reach = |greatest: DoubleIntVal| -> Option<usize> {
+		let reach = usize::try_from(greatest.saturating_add(1)).ok()?.min(n);
+		(reach > 0).then_some(reach)
+	};
+	let width = DoubleIntVal::try_from(n).expect("a term count fits in the double width");
+	let direct = reach(hi)?;
+	Some(
+		equality
+			.then(|| reach(width - lo))
+			.flatten()
+			.filter(|&reach| reach < direct)
+			.map_or((direct, false), |reach| (reach, true)),
+	)
+}
+
 /// Encode `count(lits) + term = rhs`, or `<=` when `equality` is false, by
 /// channelling a cardinality network onto the order literals of `term`.
 ///
@@ -525,13 +563,7 @@ fn encode_bool_count(
 	// is the negation of an order literal. Each value the bound takes is one
 	// such literal, and the values it takes come from the term's own.
 	let (hi, lo) = (rhs - DoubleIntVal::from(min), rhs - DoubleIntVal::from(max));
-	// A bound below one leaves every literal forced, which the degenerate
-	// shapes state without a network and this one has no output for.
-	let Some(reach) = usize::try_from(hi.saturating_add(1))
-		.ok()
-		.map(|reach| reach.min(n))
-		.filter(|&reach| reach > 0)
-	else {
+	let Some((reach, complemented)) = count_reading(n, lo, hi, equality) else {
 		return Ok(false);
 	};
 	let decision_bound = |slv: &mut LoweringContext<'_>| -> Option<DecisionBound> {
@@ -542,15 +574,30 @@ fn encode_bool_count(
 		};
 		let mut at_least = Vec::with_capacity(reach);
 		for i in 0..reach {
-			at_least.push(lit(slv, DoubleIntVal::try_from(i).ok()? + 1)?);
+			let i = DoubleIntVal::try_from(i).ok()? + 1;
+			// The complement counts `n - bound`, which is at least `i` exactly
+			// where the bound falls short of `n - i + 1`.
+			at_least.push(if complemented {
+				!lit(slv, width - i + 1)?
+			} else {
+				lit(slv, i)?
+			});
 		}
-		let floor = if lo < 0 { Some(lit(slv, 0)?) } else { None };
-		// Asking for a literal creates it, so the cap is asked for only where
-		// a reading that uses it meets a bound that can pass the literals.
-		let cap = if equality && hi > width {
+		// Asking for a literal creates it, so each is asked for only where a
+		// reading that uses it meets a bound that can pass it.
+		let below = if lo < 0 { Some(lit(slv, 0)?) } else { None };
+		let above = if equality && hi > width {
 			Some(lit(slv, width + 1)?)
 		} else {
 			None
+		};
+		// The floor of one reading is the cap of the other: the complement is
+		// not negative exactly where the bound does not pass the literals, and
+		// it passes them exactly where the bound is negative.
+		let (floor, cap) = if complemented {
+			(above.map(|l| !l), below.map(|l| !l))
+		} else {
+			(below, above)
 		};
 		Some(DecisionBound {
 			at_least,
@@ -562,10 +609,12 @@ fn encode_bool_count(
 	let Some(bound) = decision_bound(slv) else {
 		return Ok(false);
 	};
+	let negated = complemented.then(|| lits.iter().map(|&l| !l).collect_vec());
+	let lits = negated.as_deref().unwrap_or(lits);
 	if equality {
 		// One network read in both directions states the whole equality. Read
 		// in one direction it would state `count <= bound` alone, and the
-		// converse would take a second network over the negated literals.
+		// converse would take a second network over the other side.
 		encode::equal_decision(slv, lits, &bound.at_least, bound.floor, bound.cap, reif)?;
 	} else {
 		encode::at_most_decision(slv, lits, &bound.at_least, bound.floor, reif)?;
@@ -2040,7 +2089,7 @@ mod tests {
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, IntLinearLessEqBounds, IntLinearNotEqValue, LinComparator,
 			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape,
-			gcd, normalize_rhs, unique_assignment,
+			count_reading, gcd, normalize_rhs, unique_assignment,
 		},
 		lower::EncodeLevel,
 		model::{Model, deserialize::AnyView as ModelView, view::View},
@@ -3046,6 +3095,34 @@ mod tests {
     true, false, true
     true, true, false"#]],
 		);
+	}
+
+	/// An equality states the same thing counted either way about, so the
+	/// reading whose network is narrower is the one taken, and only an equality
+	/// has a second reading to take.
+	#[test]
+	fn test_count_reading_prefers_the_narrower_side() {
+		for (n, lo, hi, equality, reading) in [
+			// A bound low over its literals is read as it stands.
+			(12, 0, 3, true, Some((4, false))),
+			// One high over them is read over their negations, where three
+			// values stand for what would otherwise take twelve.
+			(12, 10, 12, true, Some((3, true))),
+			// The same bound at most, which has no second reading.
+			(12, 10, 12, false, Some((12, false))),
+			// A bound that passes the literals still reaches no further.
+			(12, 2, 20, true, Some((11, true))),
+			// Neither reading resolves fewer than the one value.
+			(12, 12, 12, true, Some((1, true))),
+			// A bound below one leaves no output to state it against.
+			(12, -4, -1, true, None),
+		] {
+			assert_eq!(
+				count_reading(n, lo, hi, equality),
+				reading,
+				"n = {n}, bound in {lo}..={hi}, equality = {equality}"
+			);
+		}
 	}
 
 	/// The count channelled onto a decision that ranges exactly as far as the
