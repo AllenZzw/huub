@@ -196,6 +196,10 @@ pub struct Cli<'a> {
 	/// reaches the level that encodes it.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliAtMostOneEncoding::Ladder, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_amo: CliAtMostOneEncoding,
+	/// State pseudo-Boolean constraints with the given encoding, once
+	/// `--encode` reaches the level that encodes them.
+	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliPseudoBooleanEncoding::Gte, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_pb: CliPseudoBooleanEncoding,
 	/// Total number of clauses that counting constraints may be encoded into,
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
@@ -276,9 +280,20 @@ pub(crate) enum CliEncodeLevel {
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// decision, using a cardinality network read in both directions.
 	CardinalityInt,
-	/// Additionally encode pseudo-Boolean constraints using a generalized
-	/// totalizer.
+	/// Additionally encode pseudo-Boolean constraints, with the encoding that
+	/// `--encode-pb` selects.
 	PseudoBoolean,
+}
+
+/// Pseudo-Boolean encodings exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliPseudoBooleanEncoding {
+	/// The generalized totalizer, with one decision per reachable sum at
+	/// every node of a tree over the terms.
+	Gte,
+	/// The generalized modulo totalizer, which carries each sum as a quotient
+	/// and a remainder by a modulus of about the square root of the bound.
+	Gmto,
 }
 
 /// Clause-database reduction target functions exposed through the CLI.
@@ -372,6 +387,7 @@ impl<'a> Cli<'a> {
 			no_trace_target: self.no_trace_target,
 			encode: self.encode,
 			encode_amo: self.encode_amo,
+			encode_pb: self.encode_pb,
 			count_budget: self.count_budget,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
@@ -428,6 +444,7 @@ impl Debug for Cli<'_> {
 			.field("no_trace_target", &self.no_trace_target)
 			.field("encode", &self.encode)
 			.field("encode_amo", &self.encode_amo)
+			.field("encode_pb", &self.encode_pb)
 			.field("count_budget", &self.count_budget)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)

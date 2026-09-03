@@ -37,7 +37,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	lower::{AtMostOneEncoding, EncodeLevel, LoweringError, ReduceType},
+	lower::{AtMostOneEncoding, EncodeLevel, LoweringError, PseudoBooleanEncoding, ReduceType},
 	model::deserialize::{
 		Goal,
 		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
@@ -54,7 +54,8 @@ use tracing::{subscriber::set_default, warn};
 pub use crate::cli::Cli;
 use crate::{
 	cli::{
-		CliAtMostOneEncoding, CliEncodeLevel, CliReduceType, CliSearchStrategy, CliSearchTrigger,
+		CliAtMostOneEncoding, CliEncodeLevel, CliPseudoBooleanEncoding, CliReduceType,
+		CliSearchStrategy, CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -137,6 +138,7 @@ impl<'a> Cli<'a> {
 			.lower()
 			.encode(self.encode.into())
 			.encode_amo(self.encode_amo.into())
+			.encode_pb(self.encode_pb.into())
 			.count_budget(self.count_budget)
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
@@ -454,6 +456,15 @@ impl From<CliEncodeLevel> for EncodeLevel {
 	}
 }
 
+impl From<CliPseudoBooleanEncoding> for PseudoBooleanEncoding {
+	fn from(value: CliPseudoBooleanEncoding) -> Self {
+		match value {
+			CliPseudoBooleanEncoding::Gte => PseudoBooleanEncoding::Gte,
+			CliPseudoBooleanEncoding::Gmto => PseudoBooleanEncoding::Gmto,
+		}
+	}
+}
+
 impl From<CliReduceType> for ReduceType {
 	fn from(value: CliReduceType) -> Self {
 		match value {
@@ -517,7 +528,7 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{AtMostOneEncoding, EncodeLevel, Lowerer, ReduceType};
+	use huub::lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding, ReduceType};
 
 	use crate::cli::{Cli, CliReduceType};
 
@@ -539,6 +550,10 @@ mod tests {
 		assert_eq!(
 			AtMostOneEncoding::from(cli.encode_amo),
 			Lowerer::DEFAULT_ENCODE_AMO
+		);
+		assert_eq!(
+			PseudoBooleanEncoding::from(cli.encode_pb),
+			Lowerer::DEFAULT_ENCODE_PB
 		);
 		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);

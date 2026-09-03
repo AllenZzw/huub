@@ -1539,12 +1539,13 @@ where
 						&& self.comparator != LinComparator::NotEqual
 					{
 						let (weighted, bound) = bool_weights(&terms, rhs.into());
+						let pb = slv.encode_pb();
 						if self.comparator == LinComparator::Equal {
 							let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
 							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
-							encode::at_most_weighted(slv, &rest, total - bound, fwd)?;
+							encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
 						}
-						return encode::at_most_weighted(slv, &weighted, bound, fwd);
+						return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
 					}
 				}
 			};
@@ -1672,7 +1673,10 @@ impl TermPart {
 
 #[cfg(test)]
 mod tests {
-	use std::num::{NonZero, NonZeroI32};
+	use std::{
+		iter,
+		num::{NonZero, NonZeroI32},
+	};
 
 	use expect_test::expect;
 	use itertools::Itertools;
@@ -1686,7 +1690,7 @@ mod tests {
 			UniqueSolution, admits_one_solution, bezout, bool_shape, count_reading,
 			encode::decision_clauses, gcd, normalize_rhs, unique_assignment,
 		},
-		lower::{AtMostOneEncoding, EncodeLevel},
+		lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding},
 		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp, view::View},
 		solver::{self, Decision, Solver, Status, Value, view::integer::IntView},
 		views::LinearBoolView,
@@ -3494,6 +3498,39 @@ mod tests {
 		);
 	}
 
+	/// The two networks on the same constraint, read back from the statistics
+	/// that lowering keeps: twenty terms weighted one to twenty, bounded at a
+	/// hundred, which is wide enough for the modulus to pay for itself.
+	#[test]
+	fn test_encode_pseudo_boolean_costs_by_encoding() {
+		let costs = |pb: PseudoBooleanEncoding| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(20);
+			let sum = lits
+				.iter()
+				.enumerate()
+				.skip(1)
+				.fold(IntLinearExp::from(lits[0] * 1), |acc, (i, &l)| {
+					acc + l * (i as IntVal + 1)
+				});
+			prb.linear(sum).le(100).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(EncodeLevel::PseudoBoolean)
+				.encode_pb(pb)
+				.to_solver()
+				.unwrap();
+			let stats = slv.init_statistics();
+			(stats.auxiliary_decisions, stats.clauses)
+		};
+		// The totalizer carries a decision per reachable sum up to a hundred and
+		// one at every node near the root, and a node's clauses are the product
+		// of its children's. The modulus is eleven, so a node carries at most
+		// ten quotients and eleven remainders instead.
+		assert_eq!(costs(PseudoBooleanEncoding::Gte), (445, 11_224));
+		assert_eq!(costs(PseudoBooleanEncoding::Gmto), (181, 952));
+	}
+
 	/// A scale that the right-hand side is not a multiple of settles the
 	/// constraint without a count, which the encoding must state rather than
 	/// leave to a propagator.
@@ -3507,6 +3544,23 @@ mod tests {
 		prb.expect_solutions_encoded(
 			&[a, b, c],
 			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, true
+    true, true, false"#]],
+		);
+	}
+
+	/// The modulo totalizer on the constraints the totalizer is tested on.
+	#[test]
+	fn test_encode_pseudo_boolean_eq_gmto() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).eq(3).post().unwrap();
+		prb.expect_solutions_encoded_pb(
+			&[a, b, c],
+			PseudoBooleanEncoding::Gmto,
 			expect![[r#"
     false, false, true
     true, true, false"#]],
@@ -3581,6 +3635,53 @@ mod tests {
 		);
 	}
 
+	/// Weights whose sums run well past the bound, so that most quotients
+	/// fold onto the first refused one and the remainders wrap more than once.
+	#[test]
+	fn test_encode_pseudo_boolean_le_clamped_gmto() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 3 + b * 5 + c * 7 + d * 2)
+			.le(8)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded_pb(
+			&[a, b, c, d],
+			PseudoBooleanEncoding::Gmto,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, true, false, false
+    false, true, false, true
+    true, false, false, false
+    true, false, false, true
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_pseudo_boolean_le_gmto() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3).le(3).post().unwrap();
+		prb.expect_solutions_encoded_pb(
+			&[a, b, c],
+			PseudoBooleanEncoding::Gmto,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
+	}
+
 	#[test]
 	fn test_encode_pseudo_boolean_le_half_reified() {
 		let mut prb = Model::default();
@@ -3596,6 +3697,38 @@ mod tests {
 		prb.expect_solutions_encoded(
 			&[a, b, c, r],
 			EncodeLevel::PseudoBoolean,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, false, true
+    true, true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_pseudo_boolean_le_half_reified_gmto() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 2 + c * 3)
+			.le(3)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded_pb(
+			&[a, b, c, r],
+			PseudoBooleanEncoding::Gmto,
 			expect![[r#"
     false, false, false, false
     false, false, false, true
@@ -3646,6 +3779,118 @@ mod tests {
     true, true, false, false
     true, true, true, false"#]],
 		);
+	}
+
+	/// A single weight past the bound, whose quotient alone is past the
+	/// bound's and so folds onto the refused one at the leaf.
+	#[test]
+	fn test_encode_pseudo_boolean_le_weight_past_bound_gmto() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 100 + c * 2)
+			.le(5)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded_pb(
+			&[a, b, c, r],
+			PseudoBooleanEncoding::Gmto,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, false, true, true
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// Every weighted upper bound and equality over two to four literals with
+	/// small distinct-enough weights, unconditional and half-reified, lowered
+	/// three ways: left to the propagators, as a generalized totalizer, and
+	/// as a generalized modulo totalizer. The three must agree on every
+	/// solution, which is the whole correctness claim of the two networks.
+	#[test]
+	fn test_encode_pseudo_boolean_matches_propagators() {
+		let mut checked = 0;
+		for n in 2..=4_usize {
+			// Four literals over four weights would take the better part of a
+			// minute, and three weights still reach every join of the tree.
+			let choices: &[IntVal] = if n < 4 { &[1, 2, 3, 5] } else { &[1, 2, 5] };
+			for weights in iter::repeat_n(choices.iter().copied(), n).multi_cartesian_product() {
+				// Equal weights count rather than weigh, which is another
+				// shape's business.
+				if weights.iter().all_equal() {
+					continue;
+				}
+				let total: IntVal = weights.iter().sum();
+				for rhs in 0..=total {
+					for (equality, reified) in
+						[(false, false), (false, true), (true, false), (true, true)]
+					{
+						let mut prb = Model::default();
+						let lits = prb.new_bool_decisions(n);
+						let r = reified.then(|| prb.new_bool_decision());
+						let sum = lits
+							.iter()
+							.zip(&weights)
+							.skip(1)
+							.fold(IntLinearExp::from(lits[0] * weights[0]), |acc, (&l, &w)| {
+								acc + l * w
+							});
+						let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+						vars.extend(r.map(ModelView::from));
+						let builder = prb.linear(sum);
+						let builder = if equality {
+							builder.eq(rhs)
+						} else {
+							builder.le(rhs)
+						};
+						let posted = match r {
+							Some(r) => builder.implied_by(r).post(),
+							None => builder.post(),
+						};
+						// An equality no subset of the weights meets is refused
+						// at posting when unconditional, and there is then
+						// nothing to lower.
+						if posted.is_err() {
+							assert!(equality && !reified, "{weights:?} {rhs} refused");
+							continue;
+						}
+						let by_propagators = prb.solutions_lowered(
+							&vars,
+							EncodeLevel::None,
+							Lowerer::DEFAULT_ENCODE_AMO,
+							Lowerer::DEFAULT_ENCODE_PB,
+						);
+						for pb in [PseudoBooleanEncoding::Gte, PseudoBooleanEncoding::Gmto] {
+							assert_eq!(
+								by_propagators,
+								prb.solutions_lowered(
+									&vars,
+									EncodeLevel::PseudoBoolean,
+									Lowerer::DEFAULT_ENCODE_AMO,
+									pb
+								),
+								"{weights:?} {} {rhs}, reified {reified}, by {pb:?}",
+								if equality { "=" } else { "<=" }
+							);
+						}
+						checked += 1;
+					}
+				}
+			}
+		}
+		assert!(checked > 1_000, "only {checked} constraints checked");
 	}
 
 	/// A weighted disequality is neither an upper bound nor a pair of them, so

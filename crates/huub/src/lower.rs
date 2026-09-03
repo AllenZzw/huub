@@ -109,8 +109,8 @@ pub enum EncodeLevel {
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// decision, using a cardinality network read in both directions.
 	CardinalityInt,
-	/// Additionally encode pseudo-Boolean constraints using a generalized
-	/// totalizer.
+	/// Additionally encode pseudo-Boolean constraints, with the encoding that
+	/// a [`PseudoBooleanEncoding`] selects.
 	PseudoBoolean,
 }
 
@@ -170,6 +170,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// [`encode`](Lowerer::encode) asks for it to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_AMO)]
 	encode_amo: AtMostOneEncoding,
+	/// The encoding that pseudo-Boolean constraints are stated with, when
+	/// [`encode`](Lowerer::encode) asks for them to be encoded.
+	#[builder(default = Lowerer::DEFAULT_ENCODE_PB)]
+	encode_pb: PseudoBooleanEncoding,
 	/// Whether to enable inprocessing in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_INPROCESSING)]
 	inprocessing: bool,
@@ -303,6 +307,8 @@ pub struct LoweringContext<'a> {
 	encode: EncodeLevel,
 	/// The encoding that the at-most-one family is stated with.
 	encode_amo: AtMostOneEncoding,
+	/// The encoding that pseudo-Boolean constraints are stated with.
+	encode_pb: PseudoBooleanEncoding,
 	/// The mapping from decision variables in the [`Model`] to the
 	/// corresponding view in the [`Solver`].
 	map: &'a LoweringMap,
@@ -350,6 +356,25 @@ pub(crate) struct LoweringMapBuilder {
 	pub(crate) int_eager_limit: usize,
 	/// Map of integer decisions to integer views.
 	pub(crate) int_map: Vec<Option<solver::View<IntVal>>>,
+}
+
+/// The clausal encoding that a pseudo-Boolean constraint is stated with, once
+/// [`EncodeLevel::PseudoBoolean`] asks for it to be encoded at all.
+///
+/// Both encodings state the forward direction only and refuse the same sums,
+/// so the choice changes the size of the formula and what the SAT solver can
+/// learn over it, but never the solutions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PseudoBooleanEncoding {
+	/// The generalized totalizer: a tree over the terms whose every node
+	/// carries one decision per sum its literals can reach, so that a node
+	/// costs the product of the sums its two children reach.
+	Gte,
+	/// The generalized modulo totalizer: the same tree, with each sum carried
+	/// as a quotient and a remainder by a modulus of about the square root of
+	/// the bound, so that a node costs about the bound rather than its square.
+	Gmto,
 }
 
 /// The function CaDiCaL uses to compute the target size of the learned clause
@@ -655,6 +680,9 @@ impl Lowerer {
 	/// The default value when [`encode_amo`](Lowerer::encode_amo) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_AMO: AtMostOneEncoding = AtMostOneEncoding::Ladder;
+	/// The default value when [`encode_pb`](Lowerer::encode_pb) is not
+	/// explicitly set.
+	pub const DEFAULT_ENCODE_PB: PseudoBooleanEncoding = PseudoBooleanEncoding::Gte;
 	/// The default value when [`inprocessing`](Lowerer::inprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_INPROCESSING: bool = false;
@@ -770,6 +798,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			count_budget: complete.count_budget,
 			encode: complete.encode,
 			encode_amo: complete.encode_amo,
+			encode_pb: complete.encode_pb,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
 			preprocessing: complete.preprocessing,
@@ -838,6 +867,7 @@ impl LowererComplete<&mut Model> {
 			count_budget,
 			encode,
 			encode_amo,
+			encode_pb,
 			inprocessing,
 			int_eager_limit,
 			preprocessing,
@@ -927,6 +957,7 @@ impl LowererComplete<&mut Model> {
 			&model.trail,
 			encode,
 			encode_amo,
+			encode_pb,
 			count_budget,
 		);
 		let lowered = model
@@ -1021,6 +1052,11 @@ impl<'a> LoweringContext<'a> {
 		self.encode
 	}
 
+	/// The encoding that pseudo-Boolean constraints are stated with.
+	pub(crate) fn encode_pb(&self) -> PseudoBooleanEncoding {
+		self.encode_pb
+	}
+
 	/// Read a trailed value from the [`Model`] trail.
 	pub fn model_trailed<T: Bytes>(&self, i: Trailed<T>) -> T {
 		T::from_bytes(self.trail[i.index as usize])
@@ -1033,12 +1069,14 @@ impl<'a> LoweringContext<'a> {
 		trail: &'a [[u8; 8]],
 		encode: EncodeLevel,
 		encode_amo: AtMostOneEncoding,
+		encode_pb: PseudoBooleanEncoding,
 		count_budget: usize,
 	) -> Self {
 		Self {
 			slv,
 			encode,
 			encode_amo,
+			encode_pb,
 			map,
 			error: None,
 			count_budget,

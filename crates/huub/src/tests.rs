@@ -18,7 +18,7 @@ use crate::{
 		Conflict,
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
 	},
-	lower::{AtMostOneEncoding, EncodeLevel, Lowerer},
+	lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding},
 	model::{Model, deserialize::AnyView as ModelView},
 	solver::{
 		AnyView as SolverView, IntLitMeaning, LiteralStrategy, Solver, Status, Valuation, Value,
@@ -339,9 +339,14 @@ impl Model {
 		count: usize,
 		pred: impl Fn(&[Value]) -> bool,
 	) {
-		let encoded = self.solutions_lowered(vars, level, amo);
+		let encoded = self.solutions_lowered(vars, level, amo, Lowerer::DEFAULT_ENCODE_PB);
 		assert_eq!(
-			self.solutions_lowered(vars, EncodeLevel::None, Lowerer::DEFAULT_ENCODE_AMO),
+			self.solutions_lowered(
+				vars,
+				EncodeLevel::None,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
 			encoded,
 			"the encoding at {level:?} by {amo:?} does not have the solutions of the propagators"
 		);
@@ -378,28 +383,71 @@ impl Model {
 		expected: Expect,
 	) {
 		assert_eq!(
-			self.solutions_lowered(vars, EncodeLevel::None, Lowerer::DEFAULT_ENCODE_AMO),
-			self.solutions_lowered(vars, level, Lowerer::DEFAULT_ENCODE_AMO),
+			self.solutions_lowered(
+				vars,
+				EncodeLevel::None,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
+			self.solutions_lowered(
+				vars,
+				level,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
 			"the encoding at {level:?} does not have the solutions of the propagators"
 		);
 		self.expect_solutions(vars, expected);
 	}
 
+	/// [`Model::expect_solutions_encoded`] at the pseudo-Boolean level, with
+	/// the weighted shapes stated by `pb`.
+	pub(crate) fn expect_solutions_encoded_pb<V: Into<ModelView> + Clone>(
+		self,
+		vars: &[V],
+		pb: PseudoBooleanEncoding,
+		expected: Expect,
+	) {
+		assert_eq!(
+			self.solutions_lowered(
+				vars,
+				EncodeLevel::None,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
+			self.solutions_lowered(
+				vars,
+				EncodeLevel::PseudoBoolean,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				pb
+			),
+			"the encoding by {pb:?} does not have the solutions of the propagators"
+		);
+		self.expect_solutions(vars, expected);
+	}
+
 	/// The sorted solutions over `vars` of the model lowered with the shapes up
-	/// to `level` encoded, the at-most-one family among them by `amo`.
-	fn solutions_lowered<V: Into<ModelView> + Clone>(
+	/// to `level` encoded, the at-most-one family among them by `amo` and the
+	/// weighted shapes by `pb`.
+	pub(crate) fn solutions_lowered<V: Into<ModelView> + Clone>(
 		&self,
 		vars: &[V],
 		level: EncodeLevel,
 		amo: AtMostOneEncoding,
+		pb: PseudoBooleanEncoding,
 	) -> Vec<Vec<Value>> {
-		let (mut slv, map): (Solver, _) = self
+		// A model that lowering already refuses has no solutions, which is what
+		// an encoding of it must be held to as well.
+		let Ok((mut slv, map)): Result<(Solver, _), _> = self
 			.clone()
 			.lower()
 			.encode(level)
 			.encode_amo(amo)
+			.encode_pb(pb)
 			.to_solver()
-			.unwrap();
+		else {
+			return Vec::new();
+		};
 		let vars = vars
 			.iter()
 			.map(|v| map.get_any(&mut slv, v.clone().into()))
@@ -410,7 +458,11 @@ impl Model {
 			.all_solutions(vars.clone())
 			.collect_solutions_in(vars, &mut solns)
 			.satisfy();
-		assert_eq!(status, Status::Complete);
+		assert!(
+			status == Status::Complete || (status == Status::Unsatisfiable && solns.is_empty()),
+			"enumeration ended {status:?} with {} solutions",
+			solns.len()
+		);
 		solns.sort();
 		solns
 	}
