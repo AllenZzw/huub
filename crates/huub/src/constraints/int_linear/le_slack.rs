@@ -1,0 +1,455 @@
+//! Slack-scheduled variant of the bounds propagator for the linear `≤`
+//! constraint.
+//!
+//! Wraps the propagator in the sibling `le_bounds` module and infers exactly
+//! what it infers; the only difference is when it runs. An advisor keeps the
+//! slack `max - Σ min(term)` up to date from every bound change and schedules
+//! the propagator only when that slack drops below the largest span a term
+//! still has, so a change that cannot prune anything never costs a run.
+//! With `TRACK_MAX` the sum of the maxima is tracked as well, so that an
+//! entailed constraint stops scheduling itself altogether.
+
+use std::any::TypeId;
+
+use crate::{
+	DeepClone, IntVal,
+	actions::{
+		InitActions, IntEvent, IntInspectionActions, IntPropCond, PostingActions, ReasoningEngine,
+		Trailed, TrailingActions,
+	},
+	constraints::{
+		BoolSolverActions, IntSolverActions, Propagator,
+		int_linear::{
+			DoubleIntVal, IntLinearLessEqBounds, IntLinearLessEqBoundsImpl,
+			IntLinearLessEqImpBounds, saturate,
+		},
+	},
+	helpers::{
+		overflow::{OverflowMode, OverflowPossible},
+		true_type::True,
+	},
+	solver::{self, BoolView, Decision, queue::PriorityLevel},
+};
+
+/// Type alias for the half-reified version of the [`IntLinearLessEqSlackImpl`]
+/// propagator.
+pub type IntLinearLessEqImpSlack<OV, IV, BV, const TRACK_MAX: bool> =
+	IntLinearLessEqSlackImpl<OV, IV, BV, TRACK_MAX>;
+
+/// Type alias for the non-reified version of the [`IntLinearLessEqSlackImpl`]
+/// propagator.
+pub type IntLinearLessEqSlack<OV, IV, const TRACK_MAX: bool> =
+	IntLinearLessEqSlackImpl<OV, IV, True, TRACK_MAX>;
+
+/// Bounds consistent propagator for the `int_lin_le` or `int_lin_le_imp`
+/// constraint that maintains the slack of the constraint incrementally, so
+/// that it is only scheduled when it can actually prune something.
+///
+/// The slack `max - Σ min(term)` is the amount by which any single term may
+/// still grow, so propagation is possible exactly when some term can grow
+/// further than the slack allows, and the constraint is violated when the
+/// slack is negative. The advisor keeps the slack up to date from the value
+/// each bound change replaced, and compares it against `max_span`, which
+/// bounds how far any term can still grow.
+///
+/// The slack is only ever an over-estimate: an advisor is not told about a
+/// change until the SAT solver reports the corresponding literal back, so a
+/// change that a propagator has already enacted may not be accounted for yet.
+/// That is safe because every enacted change is eventually reported, and the
+/// advisor decides again on each one, so the last advice for a batch of
+/// changes is taken with all of them applied.
+///
+/// See Harvey and Schimpf, "Bounds consistency techniques for long linear
+/// constraints" (2002) for the slack formulation, and Schulte and Stuckey,
+/// "Efficient constraint propagation engines" (TOPLAS 2008) for the advisor
+/// design.
+#[derive(Clone, Debug, DeepClone, Eq, PartialEq)]
+pub struct IntLinearLessEqSlackImpl<OV: OverflowMode, IV, BV, const TRACK_MAX: bool> {
+	/// The propagator whose scheduling is being made incremental.
+	inner: IntLinearLessEqBoundsImpl<OV, IV, BV>,
+	/// The slack of the constraint, `max - Σ min(term)`, saturated into the
+	/// [`IntVal`] range.
+	slack: Trailed<IntVal>,
+	/// An upper bound on the largest `max(term) - min(term)` over the terms,
+	/// refreshed whenever the propagator runs. [`IntVal::MAX`] marks a span
+	/// that did not fit, and is therefore unknown.
+	max_span: Trailed<IntVal>,
+	/// `max - Σ max(term)`, saturated into the [`IntVal`] range. The constraint
+	/// is entailed while this is non-negative. Only maintained when
+	/// `TRACK_MAX`.
+	max_slack: Trailed<IntVal>,
+}
+
+impl<const TRACK_MAX: bool>
+	IntLinearLessEqImpSlack<OverflowPossible, solver::View<IntVal>, Decision<bool>, TRACK_MAX>
+{
+	/// Create a new [`IntLinearLessEqImpSlack`] propagator and post it in the
+	/// solver.
+	///
+	/// # Panics
+	///
+	/// Panics if no terms are given. An empty linear constraint is a constant
+	/// comparison rather than a propagation problem, so the caller must
+	/// evaluate it directly instead of posting a propagator.
+	pub fn post<E>(
+		solver: &mut E,
+		vars: impl IntoIterator<Item = solver::View<IntVal>>,
+		max: impl Into<DoubleIntVal>,
+		reification: solver::View<bool>,
+	) where
+		E: PostingActions + ?Sized,
+		solver::View<IntVal>: IntInspectionActions<E>,
+	{
+		let max = max.into();
+		let reification = match reification.0 {
+			BoolView::Lit(r) => r,
+			BoolView::Const(true) => {
+				return IntLinearLessEqSlack::<_, _, TRACK_MAX>::post(solver, vars, max);
+			}
+			BoolView::Const(false) => return,
+		};
+		let inner = IntLinearLessEqImpBounds::build(solver, vars, max, reification);
+		let prop = Self::new(solver, inner);
+		solver.add_propagator(Box::new(prop));
+	}
+}
+
+impl<const TRACK_MAX: bool>
+	IntLinearLessEqSlack<OverflowPossible, solver::View<IntVal>, TRACK_MAX>
+{
+	/// Create a new [`IntLinearLessEqSlack`] propagator and post it in the
+	/// solver.
+	///
+	/// # Panics
+	///
+	/// Panics if no terms are given. An empty linear constraint is a constant
+	/// comparison rather than a propagation problem, so the caller must
+	/// evaluate it directly instead of posting a propagator.
+	pub fn post<E>(
+		solver: &mut E,
+		vars: impl IntoIterator<Item = solver::View<IntVal>>,
+		max: impl Into<DoubleIntVal>,
+	) where
+		E: PostingActions + ?Sized,
+		solver::View<IntVal>: IntInspectionActions<E>,
+	{
+		let inner = IntLinearLessEqBounds::build(solver, vars, max, True);
+		let prop = Self::new(solver, inner);
+		solver.add_propagator(Box::new(prop));
+	}
+}
+
+impl<OF, IV, BV, const TRACK_MAX: bool> IntLinearLessEqSlackImpl<OF, IV, BV, TRACK_MAX>
+where
+	OF: OverflowMode,
+{
+	/// Create the propagator around `inner`, allocating and seeding its trailed
+	/// state from the current bounds of the terms.
+	fn new<E>(solver: &mut E, inner: IntLinearLessEqBoundsImpl<OF, IV, BV>) -> Self
+	where
+		E: PostingActions + ?Sized,
+		IV: IntInspectionActions<E>,
+	{
+		let sum = |bound: fn(&IV, &E) -> IntVal, solver: &E| -> DoubleIntVal {
+			inner
+				.terms
+				.iter()
+				.map(|v| DoubleIntVal::from(bound(v, solver)))
+				.sum()
+		};
+		let lb_sum = sum(IV::min, solver);
+		let ub_sum = TRACK_MAX.then(|| sum(IV::max, solver));
+		let slack = solver.new_trailed(saturate(inner.max.into() - lb_sum));
+		let max_slack = solver.new_trailed(match ub_sum {
+			Some(ub_sum) => saturate(inner.max.into() - ub_sum),
+			None => IntVal::MIN,
+		});
+		// No propagation has happened yet, so the largest span is not yet known.
+		let max_span = solver.new_trailed(IntVal::MAX);
+		Self {
+			inner,
+			slack,
+			max_span,
+			max_slack,
+		}
+	}
+
+	/// Recompute the incrementally maintained slacks from scratch, given the
+	/// sum of the minima of all terms.
+	///
+	/// The maintained slacks are approximations that this restores to their
+	/// exact values, and both ways in which they drift are safe:
+	///
+	/// - They can be *too large*, because an advisor is not told about a change
+	///   until the SAT solver reports the corresponding literal back, so a
+	///   change a propagator has already enacted may not be accounted for yet.
+	///   Every enacted change is eventually reported and the advisor decides
+	///   again on each one, so the last advice for a batch of changes is taken
+	///   with all of them applied.
+	/// - They can be *too small*, because a term whose domain is nearly the
+	///   full [`IntVal`] range, or a change that could not be attributed to a
+	///   single value, saturates the slack towards [`IntVal::MIN`]. That only
+	///   schedules the propagator when it has nothing to do, and this recompute
+	///   then restores the exact value.
+	fn resync<E>(&self, ctx: &mut E::PropagationContext<'_>, lb_sum: OF::Accumulator)
+	where
+		E: ReasoningEngine,
+		IV: IntSolverActions<E>,
+	{
+		let _ = ctx.set_trailed(self.slack, saturate(self.inner.max.into() - lb_sum.into()));
+
+		if TRACK_MAX {
+			let ub_sum: DoubleIntVal = self
+				.inner
+				.terms
+				.iter()
+				.map(|v| DoubleIntVal::from(v.max(ctx)))
+				.sum();
+			let _ = ctx.set_trailed(self.max_slack, saturate(self.inner.max.into() - ub_sum));
+		}
+	}
+
+	/// Apply a term's bound change to a trailed `max - Σ bound` value, keeping
+	/// it saturated within the [`IntVal`] range.
+	fn shift<Ctx: TrailingActions>(
+		ctx: &mut Ctx,
+		slack: Trailed<IntVal>,
+		previous: IntVal,
+		current: IntVal,
+	) {
+		let shifted = DoubleIntVal::from(ctx.trailed(slack))
+			- (DoubleIntVal::from(current) - DoubleIntVal::from(previous));
+		let _ = ctx.set_trailed(slack, saturate(shifted));
+	}
+
+	/// Whether the current slack allows any term to still be pruned, and the
+	/// propagator therefore has to run.
+	fn should_enqueue<Ctx: TrailingActions>(&self, ctx: &Ctx) -> bool {
+		// Once the sum of the maxima fits under the right-hand side the
+		// constraint can no longer be violated, so nothing can be pruned.
+		if TRACK_MAX && ctx.trailed(self.max_slack) >= 0 {
+			return false;
+		}
+		let max_span = ctx.trailed(self.max_span);
+		max_span == IntVal::MAX || ctx.trailed(self.slack) < max_span
+	}
+}
+
+impl<OF, BV, E, IV, const TRACK_MAX: bool> Propagator<E>
+	for IntLinearLessEqSlackImpl<OF, IV, BV, TRACK_MAX>
+where
+	OF: OverflowMode,
+	E: ReasoningEngine,
+	BV: BoolSolverActions<E>,
+	IV: IntSolverActions<E>,
+	E::Atom: BoolSolverActions<E>,
+{
+	fn advise_of_int_change(
+		&mut self,
+		ctx: &mut E::NotificationContext<'_>,
+		data: u64,
+		event: IntEvent,
+		previous: Option<IntVal>,
+	) -> bool {
+		let Some(previous) = previous else {
+			// A term backed by a Boolean is advised through its literal, which is
+			// only ever reported as becoming fixed and carries no value to
+			// attribute the change to. The maintained slack can then only be
+			// brought up to date by running the propagator.
+			debug_assert_eq!(event, IntEvent::Fixed);
+			// Saturate the slack so that it stays an under-estimate until the
+			// propagator runs and recomputes it.
+			let _ = ctx.set_trailed(self.slack, IntVal::MIN);
+			return true;
+		};
+		let term = self.inner.terms[data as usize].clone();
+		let previous = term.transform_decision_val(previous);
+		match event {
+			IntEvent::LowerBound => Self::shift(ctx, self.slack, previous, term.min(ctx)),
+			IntEvent::UpperBound => {
+				debug_assert!(TRACK_MAX);
+				Self::shift(ctx, self.max_slack, previous, term.max(ctx));
+			}
+			e => unreachable!("advised of {e:?} by a bound subscription"),
+		}
+		self.should_enqueue(ctx)
+	}
+
+	fn explain(
+		&mut self,
+		ctx: &mut E::ExplanationContext<'_>,
+		lit: E::Atom,
+		data: u64,
+		reason: &mut E::ReasonSink<'_>,
+	) {
+		self.inner.explain(ctx, lit, data, reason);
+	}
+
+	fn initialize(&mut self, ctx: &mut E::InitializationContext<'_>) {
+		ctx.set_priority(PriorityLevel::Low);
+		// Run once, so that the largest span of the terms becomes known and the
+		// advisor can start suppressing work.
+		ctx.enqueue_now(true);
+		for (i, v) in self.inner.terms.iter().enumerate() {
+			v.advise_when(ctx, IntPropCond::LowerBound, i as u64);
+			if TRACK_MAX {
+				// A second subscription, rather than `IntPropCond::Bounds`, so that
+				// each bound is advised of separately and can be attributed.
+				v.advise_when(ctx, IntPropCond::UpperBound, i as u64);
+			}
+		}
+		self.inner.reification.enqueue_when_fixed(ctx);
+	}
+
+	#[tracing::instrument(
+		name = "int_linear_less_eq_slack",
+		target = "solver",
+		level = "trace",
+		skip(self, ctx)
+	)]
+	fn propagate(&mut self, ctx: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
+		// The maintained slack is brought up to date even when the constraint is
+		// switched off, so that it never has to be reasoned about as stale.
+		let lb_sum: OF::Accumulator = self
+			.inner
+			.terms
+			.iter()
+			.map(|v| OF::Accumulator::from(v.min(ctx)))
+			.sum();
+		self.resync(ctx, lb_sum);
+
+		let r_val = self.inner.reification.val(ctx);
+		if r_val == Some(false) {
+			return Ok(());
+		}
+
+		if TypeId::of::<BV>() != TypeId::of::<True>() && lb_sum > self.inner.max {
+			let inner = &self.inner;
+			inner.reification.fix(ctx, false, |ctx, reason| {
+				reason.extend(inner.terms.iter().map(|v| v.min_lit(ctx)));
+			})?;
+		}
+		if r_val != Some(true) {
+			return Ok(());
+		}
+
+		let max_span = self.inner.propagate_terms(ctx, lb_sum)?;
+		let _ = ctx.set_trailed(self.max_span, max_span);
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use tracing_test::traced_test;
+
+	use crate::{
+		IntSet,
+		actions::IntInspectionActions,
+		constraints::int_linear::{IntLinearLessEqBounds, IntLinearLessEqSlack},
+		solver::{IntLitMeaning, LiteralStrategy, Solver},
+	};
+
+	/// Once the sum of the maxima fits under the right-hand side the constraint
+	/// is entailed, and a propagator that tracks the maxima must stop
+	/// scheduling itself.
+	#[test]
+	#[traced_test]
+	fn slack_entailment_stops_scheduling() {
+		let mut slv = Solver::default();
+		let a = slv
+			.new_int_decision(0..=10)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		let b = slv
+			.new_int_decision(0..=10)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, vec![a, b], 12);
+		let _ = slv.propagate_next().unwrap();
+
+		// Dropping both maxima to 5 makes the sum of the maxima 10 <= 12, so the
+		// constraint can no longer be violated.
+		slv.assign_int_lit(a, IntLitMeaning::Less(6));
+		slv.assign_int_lit(b, IntLitMeaning::Less(6));
+		assert!(!slv.propagator_enqueued(0));
+
+		// Without the entailment test the remaining slack of 7 would be below the
+		// largest span of 5, and the propagator would be scheduled for nothing.
+		slv.assign_int_lit(a, IntLitMeaning::GreaterEq(5));
+		assert!(!slv.propagator_enqueued(0));
+	}
+
+	/// The slack propagator must prune exactly as much as the eager one, also
+	/// when a hole in a domain makes a bound land below the value that was
+	/// requested.
+	#[test]
+	#[traced_test]
+	fn slack_prunes_across_domain_gaps() {
+		for slack in [false, true] {
+			let mut slv = Solver::default();
+			// `a` has a hole: tightening its maximum to anything below 10 collapses
+			// it to 0, well below the requested bound.
+			let a = slv
+				.new_int_decision(IntSet::from_iter([0..=0, 10..=10]))
+				.order_literals(LiteralStrategy::Eager)
+				.direct_literals(LiteralStrategy::Eager)
+				.view();
+			let b = slv
+				.new_int_decision(0..=10)
+				.order_literals(LiteralStrategy::Eager)
+				.view();
+			if slack {
+				IntLinearLessEqSlack::<_, _, true>::post(&mut slv, vec![a, b], 8);
+			} else {
+				IntLinearLessEqBounds::post(&mut slv, vec![a, b], 8);
+			}
+			let propagated = slv.propagate_next().unwrap();
+
+			// `a <= 8` snaps to `a <= 0`, and `b <= 8` is exact.
+			assert_eq!(a.bounds(&slv), (0, 0), "slack: {slack}");
+			assert_eq!(b.bounds(&slv), (0, 8), "slack: {slack}");
+			assert_eq!(propagated.len(), 2, "slack: {slack}");
+		}
+	}
+
+	/// A change that leaves enough slack for every term must not schedule the
+	/// propagator, while one that does not must schedule it.
+	#[test]
+	#[traced_test]
+	fn slack_skips_scheduling_when_idle() {
+		let mut slv = Solver::default();
+		let a = slv
+			.new_int_decision(0..=2)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		let b = slv
+			.new_int_decision(0..=2)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, vec![a, b], 100);
+		// Run once so that the largest span is known.
+		let _ = slv.propagate_next().unwrap();
+		assert!(!slv.propagator_enqueued(0));
+
+		// Plenty of slack is left, so raising a minimum cannot prune anything.
+		slv.assign_int_lit(a, IntLitMeaning::GreaterEq(1));
+		assert!(!slv.propagator_enqueued(0));
+
+		// Once the slack drops below the largest span, the propagator has to run.
+		let mut slv2 = Solver::default();
+		let x = slv2
+			.new_int_decision(0..=10)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		let y = slv2
+			.new_int_decision(0..=10)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+		IntLinearLessEqSlack::<_, _, false>::post(&mut slv2, vec![x, y], 12);
+		let _ = slv2.propagate_next().unwrap();
+		assert!(!slv2.propagator_enqueued(0));
+		slv2.assign_int_lit(x, IntLitMeaning::GreaterEq(6));
+		assert!(slv2.propagator_enqueued(0));
+	}
+}
