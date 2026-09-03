@@ -1885,6 +1885,7 @@ mod tests {
 			_context: &mut <Engine as ReasoningEngine>::NotificationContext<'_>,
 			_data: u64,
 			_event: IntEvent,
+			_previous: Option<IntVal>,
 		) -> bool {
 			*self.advised.borrow_mut() += 1;
 			false
