@@ -37,7 +37,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	lower::{EncodeLevel, LoweringError, ReduceType},
+	lower::{AtMostOneEncoding, EncodeLevel, LoweringError, ReduceType},
 	model::deserialize::{
 		Goal,
 		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
@@ -53,7 +53,9 @@ use tracing::{subscriber::set_default, warn};
 
 pub use crate::cli::Cli;
 use crate::{
-	cli::{CliEncodeLevel, CliReduceType, CliSearchStrategy, CliSearchTrigger},
+	cli::{
+		CliAtMostOneEncoding, CliEncodeLevel, CliReduceType, CliSearchStrategy, CliSearchTrigger,
+	},
 	trace::ReverseMap,
 };
 
@@ -91,6 +93,15 @@ fn print_statistics_block<W: io::Write>(stream: &mut W, name: &str, stats: &[(&s
 	outputln!(stream, "%%%mzn-stat-end");
 }
 
+impl From<CliAtMostOneEncoding> for AtMostOneEncoding {
+	fn from(value: CliAtMostOneEncoding) -> Self {
+		match value {
+			CliAtMostOneEncoding::Ladder => AtMostOneEncoding::Ladder,
+			CliAtMostOneEncoding::Product => AtMostOneEncoding::Product,
+		}
+	}
+}
+
 impl<'a> Cli<'a> {
 	/// Run the Huub solver in accordance to the given command line arguments.
 	pub fn run(&mut self) -> Result<(), String> {
@@ -125,6 +136,7 @@ impl<'a> Cli<'a> {
 		let (mut slv, meta): (Solver, _) = match fzn
 			.lower()
 			.encode(self.encode.into())
+			.encode_amo(self.encode_amo.into())
 			.count_budget(self.count_budget)
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
@@ -505,7 +517,7 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{EncodeLevel, Lowerer, ReduceType};
+	use huub::lower::{AtMostOneEncoding, EncodeLevel, Lowerer, ReduceType};
 
 	use crate::cli::{Cli, CliReduceType};
 
@@ -524,6 +536,10 @@ mod tests {
 		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
 
 		assert_eq!(EncodeLevel::from(cli.encode), Lowerer::DEFAULT_ENCODE);
+		assert_eq!(
+			AtMostOneEncoding::from(cli.encode_amo),
+			Lowerer::DEFAULT_ENCODE_AMO
+		);
 		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);

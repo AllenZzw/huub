@@ -192,6 +192,10 @@ pub struct Cli<'a> {
 	/// levels before it encode.
 	#[arg(long, value_enum, value_name = "level", default_value_t = CliEncodeLevel::None, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode: CliEncodeLevel,
+	/// State the at-most-one family with the given encoding, once `--encode`
+	/// reaches the level that encodes it.
+	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliAtMostOneEncoding::Ladder, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_amo: CliAtMostOneEncoding,
 	/// Total number of clauses that counting constraints may be encoded into,
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
@@ -239,6 +243,16 @@ pub struct Cli<'a> {
 	pub(crate) version: Option<bool>,
 }
 
+/// At-most-one encodings exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliAtMostOneEncoding {
+	/// A ladder of auxiliary decisions, one per literal.
+	Ladder,
+	/// The literals on a grid, with the constraint stated over its rows and
+	/// its columns.
+	Product,
+}
+
 /// Boolean linear encoding levels exposed through the CLI.
 ///
 /// The levels are cumulative, in the order in which they are declared here.
@@ -253,7 +267,8 @@ pub(crate) enum CliEncodeLevel {
 	/// Additionally encode the shapes that need no auxiliary variables and
 	/// admit no choice of encoding.
 	Degenerate,
-	/// Additionally encode the at-most-one family using a ladder encoding.
+	/// Additionally encode the at-most-one family, with the encoding that
+	/// `--encode-amo` selects.
 	AtMostOne,
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// constant, using a cardinality network read in one direction.
@@ -356,6 +371,7 @@ impl<'a> Cli<'a> {
 			trace_target: self.trace_target,
 			no_trace_target: self.no_trace_target,
 			encode: self.encode,
+			encode_amo: self.encode_amo,
 			count_budget: self.count_budget,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
@@ -411,6 +427,7 @@ impl Debug for Cli<'_> {
 			.field("trace_target", &self.trace_target)
 			.field("no_trace_target", &self.no_trace_target)
 			.field("encode", &self.encode)
+			.field("encode_amo", &self.encode_amo)
 			.field("count_budget", &self.count_budget)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)

@@ -18,7 +18,7 @@ use crate::{
 		Conflict,
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
 	},
-	lower::EncodeLevel,
+	lower::{AtMostOneEncoding, EncodeLevel, Lowerer},
 	model::{Model, deserialize::AnyView as ModelView},
 	solver::{
 		AnyView as SolverView, IntLitMeaning, LiteralStrategy, Solver, Status, Valuation, Value,
@@ -324,6 +324,33 @@ fn test_unify_int_view_for_bool_6() {
 }
 
 impl Model {
+	/// Check that the shapes up to `level`, with the at-most-one family stated
+	/// by `amo`, keep exactly the solutions of the propagators, and that those
+	/// are `count` solutions that `pred` admits.
+	///
+	/// This is [`Model::expect_solutions_encoded`] for a constraint whose
+	/// solutions are too many to write down beside it, which is what the
+	/// product encoding takes to reach at all.
+	pub(crate) fn assert_solutions_encoded_by<V: Into<ModelView> + Clone>(
+		self,
+		vars: &[V],
+		level: EncodeLevel,
+		amo: AtMostOneEncoding,
+		count: usize,
+		pred: impl Fn(&[Value]) -> bool,
+	) {
+		let encoded = self.solutions_lowered(vars, level, amo);
+		assert_eq!(
+			self.solutions_lowered(vars, EncodeLevel::None, Lowerer::DEFAULT_ENCODE_AMO),
+			encoded,
+			"the encoding at {level:?} by {amo:?} does not have the solutions of the propagators"
+		);
+		assert_eq!(encoded.len(), count);
+		for soln in &encoded {
+			assert!(pred(soln), "{soln:?} is not a solution");
+		}
+	}
+
 	pub(crate) fn expect_solutions<V: Into<ModelView> + Clone>(
 		mut self,
 		vars: &[V],
@@ -350,29 +377,42 @@ impl Model {
 		level: EncodeLevel,
 		expected: Expect,
 	) {
-		let solutions = |mut model: Model, level: EncodeLevel| {
-			let (mut slv, map): (Solver, _) = model.lower().encode(level).to_solver().unwrap();
-			let vars = vars
-				.iter()
-				.map(|v| map.get_any(&mut slv, v.clone().into()))
-				.collect_vec();
-			let mut solns: Vec<Vec<Value>> = Vec::new();
-			let status = slv
-				.solve()
-				.all_solutions(vars.clone())
-				.collect_solutions_in(vars, &mut solns)
-				.satisfy();
-			assert_eq!(status, Status::Complete);
-			solns.sort();
-			solns
-		};
-
 		assert_eq!(
-			solutions(self.clone(), EncodeLevel::None),
-			solutions(self.clone(), level),
+			self.solutions_lowered(vars, EncodeLevel::None, Lowerer::DEFAULT_ENCODE_AMO),
+			self.solutions_lowered(vars, level, Lowerer::DEFAULT_ENCODE_AMO),
 			"the encoding at {level:?} does not have the solutions of the propagators"
 		);
 		self.expect_solutions(vars, expected);
+	}
+
+	/// The sorted solutions over `vars` of the model lowered with the shapes up
+	/// to `level` encoded, the at-most-one family among them by `amo`.
+	fn solutions_lowered<V: Into<ModelView> + Clone>(
+		&self,
+		vars: &[V],
+		level: EncodeLevel,
+		amo: AtMostOneEncoding,
+	) -> Vec<Vec<Value>> {
+		let (mut slv, map): (Solver, _) = self
+			.clone()
+			.lower()
+			.encode(level)
+			.encode_amo(amo)
+			.to_solver()
+			.unwrap();
+		let vars = vars
+			.iter()
+			.map(|v| map.get_any(&mut slv, v.clone().into()))
+			.collect_vec();
+		let mut solns: Vec<Vec<Value>> = Vec::new();
+		let status = slv
+			.solve()
+			.all_solutions(vars.clone())
+			.collect_solutions_in(vars, &mut solns)
+			.satisfy();
+		assert_eq!(status, Status::Complete);
+		solns.sort();
+		solns
 	}
 }
 

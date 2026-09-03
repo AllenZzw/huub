@@ -6,13 +6,13 @@
 //!
 //! [`bool_shape`]: super::bool_shape
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, iter};
 
 use itertools::Itertools;
 
 use crate::{
 	constraints::int_linear::DoubleIntVal,
-	lower::{LoweringContext, LoweringError},
+	lower::{AtMostOneEncoding, LoweringContext, LoweringError},
 	solver::{self, BoolView},
 };
 
@@ -109,14 +109,18 @@ pub(crate) fn at_most_k(
 	slv.add_clause(reif.clause([!run[k]]))
 }
 
-/// Encode that at most one literal in `lits` holds, using a ladder of
-/// auxiliary decisions.
+/// Encode that at most one literal in `lits` holds, with the network that
+/// `encoding` selects.
 pub(crate) fn at_most_one(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
+	encoding: AtMostOneEncoding,
 	reif: Forward,
 ) -> Result<(), LoweringError> {
-	ladder(slv, lits, false, reif)
+	match encoding {
+		AtMostOneEncoding::Ladder => ladder(slv, lits, false, reif),
+		AtMostOneEncoding::Product => product(slv, lits, false, reif),
+	}
 }
 
 /// Encode that the weighted literals in `terms` sum to at most `bound`, using a
@@ -328,17 +332,33 @@ pub(crate) fn equal_decision(
 	Ok(())
 }
 
-/// Encode that exactly one literal in `lits` holds, using a ladder of
-/// auxiliary decisions.
+/// Encode that exactly one literal in `lits` holds, with the network that
+/// `encoding` selects.
 ///
 /// An empty `lits` cannot hold, so it is a conflict when the constraint is
 /// unconditional, and fixes the reification to false otherwise.
 pub(crate) fn exactly_one(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
+	encoding: AtMostOneEncoding,
 	reif: Forward,
 ) -> Result<(), LoweringError> {
-	ladder(slv, lits, true, reif)
+	match encoding {
+		AtMostOneEncoding::Ladder => ladder(slv, lits, true, reif),
+		AtMostOneEncoding::Product => product(slv, lits, true, reif),
+	}
+}
+
+/// The rows and columns of the grid that [`product`] places `n` literals on.
+///
+/// The width is the least that squares to at least `n`, and the height is what
+/// `n` then takes of that width, so the two are equal or the height is the
+/// smaller by one. Zero literals have no width to be placed on.
+fn grid(n: usize) -> (usize, usize) {
+	let root = n.isqrt();
+	let cols = if root * root < n { root + 1 } else { root };
+	let rows = if cols == 0 { 0 } else { n.div_ceil(cols) };
+	(rows, cols)
 }
 
 /// Encode that at most one literal in `lits` holds, or exactly one when
@@ -411,6 +431,56 @@ fn merged(
 	}
 	out.push(odds[odds.len() - 1]);
 	Ok(out)
+}
+
+/// Encode that at most one literal in `lits` holds, or exactly one when
+/// `exactly`, by placing the literals on a grid and stating the constraint over
+/// its rows and over its columns instead.
+///
+/// This is the product encoding of Chen, *A new SAT encoding of the
+/// at-most-one constraint* (ModRef 2010). Each literal raises the decision for
+/// its row and the one for its column, so two literals that hold raise two
+/// column decisions if they share a row and two row decisions otherwise, and a
+/// ladder over the rows and one over the columns refuse both. The row and
+/// column decisions are also defined from their literals in the other
+/// direction, as the ladder defines its rungs, so that no auxiliary decision
+/// is left for the search to branch on freely. That converse is what makes
+/// exactly one row the same as exactly one literal, so `exactly` is asked of
+/// the row ladder and of nothing else.
+///
+/// A grid of `r` rows and `c` columns, both about `sqrt(n)`, costs
+/// `2n + 5(r + c)` clauses and `2(r + c) + 2` auxiliary decisions against the
+/// `4n` and `n + 1` of the ladder. The grid pays for its rows and columns
+/// before it saves anything on the literals, so it is the smaller network only
+/// from twenty-eight literals on; the choice between the two is the caller's.
+fn product(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	exactly: bool,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	// A grid has no width to place nothing on; the ladder states the empty
+	// constraint, which is nothing at all or, when `exactly`, a conflict.
+	if lits.is_empty() {
+		return ladder(slv, lits, exactly, reif);
+	}
+	let (rows, cols) = grid(lits.len());
+	let row_of = slv.new_bool_decisions(rows);
+	let col_of = slv.new_bool_decisions(cols);
+	for (i, &lit) in lits.iter().enumerate() {
+		slv.add_clause(reif.clause([!lit, row_of[i / cols]]))?;
+		slv.add_clause(reif.clause([!lit, col_of[i % cols]]))?;
+	}
+	for (row, &r) in row_of.iter().enumerate() {
+		let members = lits.iter().skip(row * cols).take(cols).copied();
+		slv.add_clause(reif.clause(iter::once(!r).chain(members)))?;
+	}
+	for (col, &c) in col_of.iter().enumerate() {
+		let members = lits.iter().skip(col).step_by(cols).copied();
+		slv.add_clause(reif.clause(iter::once(!c).chain(members)))?;
+	}
+	ladder(slv, &row_of, exactly, reif)?;
+	ladder(slv, &col_of, false, reif)
 }
 
 /// Two runs sorted greatest first, joined into one that is only long enough to
@@ -588,7 +658,7 @@ impl Reified {
 mod tests {
 	use itertools::Itertools;
 
-	use crate::constraints::int_linear::encode::decision_clauses;
+	use crate::constraints::int_linear::encode::{decision_clauses, grid};
 
 	/// The comparators that [`counted`] writes for `n` literals and a bound of
 	/// `reach` values, counted over the same recursion the encoder takes and
@@ -676,6 +746,26 @@ mod tests {
 					);
 				}
 			}
+		}
+	}
+
+	/// The grid is as narrow as it can be while holding every literal, and it
+	/// is never a row taller than it needs to be.
+	#[test]
+	fn test_grid_holds_every_literal_and_no_empty_row() {
+		assert_eq!(grid(0), (0, 0));
+		for n in 1..=10_000_usize {
+			let (rows, cols) = grid(n);
+			assert!(rows * cols >= n, "n = {n}: {rows} x {cols} holds less");
+			assert!(
+				(cols - 1) * (cols - 1) < n,
+				"n = {n}: {cols} columns is one too many"
+			);
+			assert!(
+				(rows - 1) * cols < n,
+				"n = {n}: {rows} rows is one too many"
+			);
+			assert!(rows <= cols && cols <= rows + 1, "n = {n}: {rows} x {cols}");
 		}
 	}
 }

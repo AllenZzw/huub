@@ -57,6 +57,28 @@ use crate::{
 	views::LinearBoolView,
 };
 
+/// The clausal encoding that the at-most-one family is stated with, once
+/// [`EncodeLevel::AtMostOne`] asks for the family to be encoded at all.
+///
+/// Both encodings state the same constraint and define their auxiliary
+/// decisions from the literals in both directions, so the choice changes the
+/// size of the formula and what the SAT solver can learn over it, but never the
+/// solutions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AtMostOneEncoding {
+	/// A ladder of auxiliary decisions, each recording that the literal that
+	/// holds, if one does, lies at or after its position: `n + 1` auxiliary
+	/// decisions and `4n` clauses for `n` literals.
+	Ladder,
+	/// The literals placed on a grid of about `sqrt(n)` rows and columns, with
+	/// the constraint stated over the rows and over the columns rather than
+	/// over the literals: about `4 sqrt(n)` auxiliary decisions and
+	/// `2n + 10 sqrt(n)` clauses, which is the smaller network from
+	/// twenty-eight literals on and the larger below that.
+	Product,
+}
+
 /// How much of the Boolean linear constraint population is turned into clauses
 /// during lowering, rather than being left to a propagator.
 ///
@@ -78,7 +100,8 @@ pub enum EncodeLevel {
 	/// Additionally encode the shapes that are degenerate, in the sense that
 	/// they need no auxiliary variables and admit no choice of encoding.
 	Degenerate,
-	/// Additionally encode the at-most-one family using a ladder encoding.
+	/// Additionally encode the at-most-one family, with the encoding that an
+	/// [`AtMostOneEncoding`] selects.
 	AtMostOne,
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// constant, using a cardinality network read in one direction.
@@ -143,6 +166,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// clauses rather than leave to a propagator.
 	#[builder(default = Lowerer::DEFAULT_ENCODE)]
 	encode: EncodeLevel,
+	/// The encoding that the at-most-one family is stated with, when
+	/// [`encode`](Lowerer::encode) asks for it to be encoded.
+	#[builder(default = Lowerer::DEFAULT_ENCODE_AMO)]
+	encode_amo: AtMostOneEncoding,
 	/// Whether to enable inprocessing in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_INPROCESSING)]
 	inprocessing: bool,
@@ -274,6 +301,8 @@ pub struct LoweringContext<'a> {
 	/// How much of the Boolean linear constraint population to turn into
 	/// clauses rather than leave to a propagator.
 	encode: EncodeLevel,
+	/// The encoding that the at-most-one family is stated with.
+	encode_amo: AtMostOneEncoding,
 	/// The mapping from decision variables in the [`Model`] to the
 	/// corresponding view in the [`Solver`].
 	map: &'a LoweringMap,
@@ -623,6 +652,9 @@ impl Lowerer {
 	/// The default value when [`encode`](Lowerer::encode) is not explicitly
 	/// set.
 	pub const DEFAULT_ENCODE: EncodeLevel = EncodeLevel::None;
+	/// The default value when [`encode_amo`](Lowerer::encode_amo) is not
+	/// explicitly set.
+	pub const DEFAULT_ENCODE_AMO: AtMostOneEncoding = AtMostOneEncoding::Ladder;
 	/// The default value when [`inprocessing`](Lowerer::inprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_INPROCESSING: bool = false;
@@ -737,6 +769,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			conditioning: complete.conditioning,
 			count_budget: complete.count_budget,
 			encode: complete.encode,
+			encode_amo: complete.encode_amo,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
 			preprocessing: complete.preprocessing,
@@ -804,6 +837,7 @@ impl LowererComplete<&mut Model> {
 			conditioning,
 			count_budget,
 			encode,
+			encode_amo,
 			inprocessing,
 			int_eager_limit,
 			preprocessing,
@@ -887,7 +921,14 @@ impl LowererComplete<&mut Model> {
 		let map = map_builder.finalize();
 
 		// Create constraint data structures within the solver
-		let mut ctx = LoweringContext::new(&mut slv, &map, &model.trail, encode, count_budget);
+		let mut ctx = LoweringContext::new(
+			&mut slv,
+			&map,
+			&model.trail,
+			encode,
+			encode_amo,
+			count_budget,
+		);
 		let lowered = model
 			.constraints
 			.iter()
@@ -969,6 +1010,11 @@ impl<'a> LoweringContext<'a> {
 		Nogood::from_solver_views(sink)
 	}
 
+	/// The encoding that the at-most-one family is stated with.
+	pub(crate) fn encode_amo(&self) -> AtMostOneEncoding {
+		self.encode_amo
+	}
+
 	/// The amount of the Boolean linear constraint population that is to be
 	/// turned into clauses rather than left to a propagator.
 	pub(crate) fn encode_level(&self) -> EncodeLevel {
@@ -986,11 +1032,13 @@ impl<'a> LoweringContext<'a> {
 		map: &'a LoweringMap,
 		trail: &'a [[u8; 8]],
 		encode: EncodeLevel,
+		encode_amo: AtMostOneEncoding,
 		count_budget: usize,
 	) -> Self {
 		Self {
 			slv,
 			encode,
+			encode_amo,
 			map,
 			error: None,
 			count_budget,
@@ -1506,6 +1554,7 @@ impl<Sat: ExternalPropagation> LoweringActions for Solver<Sat> {
 	}
 
 	fn new_var_range(&mut self, len: usize) -> pindakaas::VarRange {
+		self.engine.borrow_mut().state.statistics.auxiliary_literals += len as u64;
 		self.sat.new_var_range(len)
 	}
 

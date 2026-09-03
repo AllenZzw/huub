@@ -1444,7 +1444,8 @@ where
 			}
 		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
 			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
-			let ladder = slv.encode_level() >= EncodeLevel::AtMostOne;
+			let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
+			let amo = slv.encode_amo();
 			let reif = encode::Reified::new(r, full_reif);
 			match shape {
 				BoolShape::AllFalse => {
@@ -1475,27 +1476,27 @@ where
 				}
 				BoolShape::AllButOne => {
 					census::record(slv, self, &terms, "bool-allbutone");
-					if ladder && let Some(fwd) = reif.forward() {
+					if one_of && let Some(fwd) = reif.forward() {
 						let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
-						return encode::exactly_one(slv, &lits, fwd);
+						return encode::exactly_one(slv, &lits, amo, fwd);
 					}
 				}
 				BoolShape::ExactlyOne => {
 					census::record(slv, self, &terms, "bool-exactly-one");
-					if encoding && (terms.len() == 2 || ladder) {
+					if encoding && (terms.len() == 2 || one_of) {
 						let lits = bool_lits(&terms);
 						match (lits.as_slice(), reif.forward()) {
 							(&[a, b], _) => return encode::xor(slv, a, b, reif),
-							(_, Some(fwd)) => return encode::exactly_one(slv, &lits, fwd),
+							(_, Some(fwd)) => return encode::exactly_one(slv, &lits, amo, fwd),
 							(_, None) => {}
 						}
 					}
 				}
 				BoolShape::AtMostOne => {
 					census::record(slv, self, &terms, "bool-atmostone");
-					if ladder && let Some(fwd) = reif.forward() {
+					if one_of && let Some(fwd) = reif.forward() {
 						let lits = bool_lits(&terms);
-						return encode::at_most_one(slv, &lits, fwd);
+						return encode::at_most_one(slv, &lits, amo, fwd);
 					}
 				}
 				BoolShape::Clause => {
@@ -1685,15 +1686,20 @@ mod tests {
 			UniqueSolution, admits_one_solution, bezout, bool_shape, count_reading,
 			encode::decision_clauses, gcd, normalize_rhs, unique_assignment,
 		},
-		lower::EncodeLevel,
-		model::{Model, deserialize::AnyView as ModelView, view::View},
-		solver::{self, Decision, Solver, Status, view::integer::IntView},
+		lower::{AtMostOneEncoding, EncodeLevel},
+		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp, view::View},
+		solver::{self, Decision, Solver, Status, Value, view::integer::IntView},
 		views::LinearBoolView,
 	};
 
 	#[test]
 	fn double_int_val() {
 		assert_eq!(size_of::<DoubleIntVal>(), 2 * size_of::<IntVal>());
+	}
+
+	/// The number of literals in `soln` that hold.
+	fn holding(soln: &[Value]) -> usize {
+		soln.iter().filter(|&v| *v == Value::Bool(true)).count()
 	}
 
 	/// A Boolean term with the given coefficient, over a distinct literal.
@@ -1780,6 +1786,13 @@ mod tests {
     1, 3, 2, 1"#]],
 			);
 		}
+	}
+
+	/// The unit-weighted sum of `lits`, of which there is at least one.
+	fn sum_of(lits: &[View<bool>]) -> IntLinearExp {
+		lits[1..]
+			.iter()
+			.fold(IntLinearExp::from(lits[0] * 1), |acc, &l| acc + l * 1)
 	}
 
 	#[test]
@@ -2120,6 +2133,34 @@ mod tests {
 		);
 	}
 
+	/// The counts that the encodings are documented at, read back from the
+	/// statistics that lowering keeps: the ladder at `n + 1` decisions and
+	/// `4n` clauses, and the grid of `r` rows and `c` columns at `2(r + c) + 2`
+	/// and `2n + 5(r + c)`.
+	#[test]
+	fn test_encode_at_most_one_costs_as_documented() {
+		let costs = |n: usize, amo: AtMostOneEncoding| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(EncodeLevel::AtMostOne)
+				.encode_amo(amo)
+				.to_solver()
+				.unwrap();
+			let stats = slv.init_statistics();
+			(stats.auxiliary_decisions, stats.clauses)
+		};
+		assert_eq!(costs(3, AtMostOneEncoding::Ladder), (4, 12));
+		assert_eq!(costs(30, AtMostOneEncoding::Ladder), (31, 120));
+		// Three literals on a grid of two rows and two columns, which is the
+		// larger network at that width.
+		assert_eq!(costs(3, AtMostOneEncoding::Product), (10, 26));
+		// Thirty literals fill a grid of five rows and six columns.
+		assert_eq!(costs(30, AtMostOneEncoding::Product), (24, 115));
+	}
+
 	/// The ladder costs auxiliary decisions, so the degenerate level must leave
 	/// the shape to its propagators.
 	#[test]
@@ -2169,6 +2210,52 @@ mod tests {
     true, true, false, false
     true, true, true, false"#]],
 		);
+	}
+
+	/// Thirty literals, so that the grid is the smaller network and no row or
+	/// column is a single literal; the solutions of a constraint that wide are
+	/// checked by their shape rather than written out.
+	#[test]
+	fn test_encode_at_most_one_product() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		prb.linear(sum_of(&lits)).le(1).post().unwrap();
+		prb.assert_solutions_encoded_by(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			31,
+			|soln| holding(soln) <= 1,
+		);
+	}
+
+	/// The grids too small for the product encoding to be the better bargain
+	/// still have to state the constraint: a single literal, a full square,
+	/// and a last row with one literal in it.
+	#[test]
+	fn test_encode_at_most_one_product_small() {
+		for n in 1..=5_usize {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			prb.assert_solutions_encoded_by(
+				&lits,
+				EncodeLevel::AtMostOne,
+				AtMostOneEncoding::Product,
+				n + 1,
+				|soln| holding(soln) <= 1,
+			);
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).eq(1).post().unwrap();
+			prb.assert_solutions_encoded_by(
+				&lits,
+				EncodeLevel::AtMostOne,
+				AtMostOneEncoding::Product,
+				n,
+				|soln| holding(soln) == 1,
+			);
+		}
 	}
 
 	/// A fully reified `AtMostOne` asks for the converse direction, which the
@@ -3279,6 +3366,76 @@ mod tests {
     false, true, true
     true, false, true
     true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_product() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		prb.linear(sum_of(&lits)).eq(1).post().unwrap();
+		prb.assert_solutions_encoded_by(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			30,
+			|soln| holding(soln) == 1,
+		);
+	}
+
+	/// Where the reification is false the encoding must constrain nothing, so
+	/// a second constraint keeps the solutions there few enough to enumerate:
+	/// all but at most one literal hold, which is itself the all-but-one shape
+	/// on a grid, and which no exactly-one solution satisfies.
+	#[test]
+	fn test_encode_exactly_one_product_half_reified() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		let r = prb.new_bool_decision();
+		prb.linear(sum_of(&lits))
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.linear(sum_of(&lits)).ge(29).post().unwrap();
+		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		vars.push(ModelView::from(r));
+		prb.assert_solutions_encoded_by(
+			&vars,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			31,
+			|soln| {
+				let (lits, r) = soln.split_at(30);
+				r[0] == Value::Bool(false) && holding(lits) >= 29
+			},
+		);
+	}
+
+	/// The reified clauses with the reification holding, which is the plain
+	/// encoding with one literal more in every clause.
+	#[test]
+	fn test_encode_exactly_one_product_half_reified_holding() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		let r = prb.new_bool_decision();
+		prb.linear(sum_of(&lits))
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.linear(r * 1).ge(1).post().unwrap();
+		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		vars.push(ModelView::from(r));
+		prb.assert_solutions_encoded_by(
+			&vars,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			30,
+			|soln| {
+				let (lits, r) = soln.split_at(30);
+				r[0] == Value::Bool(true) && holding(lits) == 1
+			},
 		);
 	}
 
