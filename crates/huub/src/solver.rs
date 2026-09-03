@@ -86,8 +86,14 @@ pub struct CollectSolutionsIn<'a, View: Valuation> {
 /// Statistics related to the initialization of the solver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitStatistics {
+	/// Number of Boolean variables created for clausal encodings rather than
+	/// for the decision variables themselves.
+	pub auxiliary_decisions: usize,
 	/// Number of (non-view) Boolean decision variables present in the solver.
 	pub bool_decisions: usize,
+	/// Number of clauses stated through the solver's interface, which leaves
+	/// out the clauses that the search adds for lazily created literals.
+	pub clauses: usize,
 	/// Number of (non-view) integer decision variables present in the solver.
 	pub int_decisions: usize,
 	/// Number of propagators in the solver.
@@ -908,6 +914,7 @@ impl<Sat: ExternalPropagation + ClauseDatabase> Solver<Sat> {
 		Iter::Item: Into<View<bool>>,
 	{
 		let clause = clause.into_iter().map(Into::into).collect_vec();
+		self.engine.borrow_mut().state.statistics.clauses += 1;
 		match ClauseDatabaseTools::add_clause(&mut self.sat, clause.iter().cloned()) {
 			Ok(()) => Ok(()),
 			Err(Unsatisfiable) => Err(Nogood::from_solver_views(clause.into_iter().map(Not::not))),
@@ -1148,8 +1155,10 @@ impl<Sat: ExternalPropagation> Solver<Sat> {
 	/// Access the initialization statistics of the [`Solver`] object.
 	pub fn init_statistics(&self) -> InitStatistics {
 		InitStatistics {
+			auxiliary_decisions: self.engine.borrow().state.statistics.auxiliary_literals as usize,
 			bool_decisions: self.engine.borrow().state.statistics.eager_literals as usize
 				+ self.engine.borrow().state.statistics.lazy_literals as usize,
+			clauses: self.engine.borrow().state.statistics.clauses as usize,
 			int_decisions: self.engine.borrow().state.int_vars.len(),
 			propagators: self.engine.borrow().propagators.len(),
 		}

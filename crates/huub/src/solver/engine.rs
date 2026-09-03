@@ -146,6 +146,12 @@ pub(crate) struct EngineStatistics {
 	pub(crate) eager_literals: u64,
 	/// Number of lazily created SAT literals to represent decision variables
 	pub(crate) lazy_literals: u64,
+	/// Number of SAT literals created for clausal encodings rather than for
+	/// decision variables.
+	pub(crate) auxiliary_literals: u64,
+	/// Number of clauses stated through the solver's interface, as opposed to
+	/// added by the search.
+	pub(crate) clauses: u64,
 }
 
 /// Description of a literal propagation event in the propagation queue.

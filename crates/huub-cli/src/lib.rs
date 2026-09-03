@@ -158,8 +158,10 @@ impl<'a> Cli<'a> {
 				"init",
 				&[
 					("boolDecisions", &stats.bool_decisions),
+					("auxiliaryDecisions", &stats.auxiliary_decisions),
 					("intDecisions", &stats.int_decisions),
 					("propagators", &stats.propagators),
+					("clauses", &stats.clauses),
 					("unifiedDecisions", &meta.stats.unified_decisions),
 					("extractedViews", &meta.stats.extracted_views),
 					(
