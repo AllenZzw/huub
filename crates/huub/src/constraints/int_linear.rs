@@ -17,7 +17,7 @@ mod le_bounds;
 mod le_slack;
 mod ne_value;
 
-use std::{iter, num::NonZero};
+use std::{cmp::Reverse, iter, num::NonZero};
 
 use itertools::{Either, Itertools};
 use pindakaas::propositional_logic::Formula;
@@ -633,6 +633,73 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 		(a, b) = (b, a % b);
 	}
 	a
+}
+
+/// The injective ternary shape among three terms, judged from their parts, or
+/// [`None`] when they do not take it.
+///
+/// The shape is `xy = d·x + s·y` where the values `s·y` takes span fewer than
+/// `d`: `x` carries the widest coefficient, `xy` a unit one, and `y` whatever
+/// is left. Where both remaining terms are units the narrower one is `y`. A
+/// scaled `y` arises when the model layer narrows a decision to two values,
+/// which the solver then carries as a Boolean view with the step of the two
+/// values as its scale. Signs do not matter, since negating a term keeps the
+/// sum injective, and neither does the right-hand side, which is an offset on
+/// `xy`.
+fn injective_parts(parts: [TermPart; 3], comparator: LinComparator) -> Option<census::Injective> {
+	if comparator != LinComparator::Equal {
+		return None;
+	}
+	let mut parts = parts;
+	parts.sort_by_key(|p| Reverse(p.scale.unsigned_abs()));
+	let [x, a, b] = parts;
+	let d = IntVal::try_from(x.scale.unsigned_abs()).ok()?;
+	if d == 1 {
+		return None;
+	}
+	let unit = |p: &TermPart| p.scale.unsigned_abs() == 1;
+	let (y, xy) = match (unit(&a), unit(&b)) {
+		(true, true) if a.span() <= b.span() => (a, b),
+		(true, true) => (b, a),
+		(true, false) => (b, a),
+		(false, true) => (a, b),
+		(false, false) => return None,
+	};
+	let span_y = IntVal::try_from(y.scale.unsigned_abs())
+		.ok()?
+		.saturating_mul(y.span());
+	if span_y >= d {
+		return None;
+	}
+	Some(census::Injective {
+		d,
+		dom_x: x.span().saturating_add(1),
+		dom_xy: xy.span().saturating_add(1),
+		span_y,
+	})
+}
+
+/// The injective ternary shape `xy = d·x + y` among the given terms, which is
+/// what the flattening of a multi-dimensional array lookup produces, or
+/// [`None`] when the terms do not take it.
+///
+/// Census only: the shape is described and then left to the propagators like
+/// any other three-term constraint. See [`census::Injective`] for what a
+/// propagator that knew the shape could infer.
+fn injective_ternary(
+	slv: &LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	comparator: LinComparator,
+) -> Option<census::Injective> {
+	let [t0, t1, t2] = terms else {
+		return None;
+	};
+	let parts = [
+		term_part(slv, t0)?,
+		term_part(slv, t1)?,
+		term_part(slv, t2)?,
+	];
+	injective_parts(parts, comparator)
 }
 
 /// Fold the total offset of a linear constraint's terms into its right-hand
@@ -1390,6 +1457,7 @@ where
 					LinComparator::NotEqual => "unique-ne",
 					_ => unreachable!("a unique solution is only sought for `=` and `!=`"),
 				},
+				None,
 			);
 			// The equality literals are only asked for once the level admits
 			// this shape, because asking for one creates it in the solver.
@@ -1442,6 +1510,8 @@ where
 					}
 				};
 			}
+		} else if let Some(injective) = injective_ternary(slv, &terms, self.comparator) {
+			census::record(slv, self, &terms, "injective-ternary", Some(injective));
 		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
 			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
 			let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
@@ -1449,40 +1519,40 @@ where
 			let reif = encode::Reified::new(r, full_reif);
 			match shape {
 				BoolShape::AllFalse => {
-					census::record(slv, self, &terms, "bool-allfalse");
+					census::record(slv, self, &terms, "bool-allfalse", None);
 					if encoding {
 						let lits = bool_lits(&terms);
 						return encode::conjunction(slv, lits.iter().map(|&l| !l), reif);
 					}
 				}
 				BoolShape::AllTrue => {
-					census::record(slv, self, &terms, "bool-alltrue");
+					census::record(slv, self, &terms, "bool-alltrue", None);
 					if encoding {
 						let lits = bool_lits(&terms);
 						return encode::conjunction(slv, lits.iter().copied(), reif);
 					}
 				}
 				BoolShape::Trivial => {
-					census::record(slv, self, &terms, "bool-trivial");
+					census::record(slv, self, &terms, "bool-trivial", None);
 					if encoding {
 						return encode::conjunction(slv, iter::empty(), reif);
 					}
 				}
 				BoolShape::Unsatisfiable => {
-					census::record(slv, self, &terms, "bool-unsat");
+					census::record(slv, self, &terms, "bool-unsat", None);
 					if encoding {
 						return encode::disjunction(slv, iter::empty(), reif);
 					}
 				}
 				BoolShape::AllButOne => {
-					census::record(slv, self, &terms, "bool-allbutone");
+					census::record(slv, self, &terms, "bool-allbutone", None);
 					if one_of && let Some(fwd) = reif.forward() {
 						let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
 						return encode::exactly_one(slv, &lits, amo, fwd);
 					}
 				}
 				BoolShape::ExactlyOne => {
-					census::record(slv, self, &terms, "bool-exactly-one");
+					census::record(slv, self, &terms, "bool-exactly-one", None);
 					if encoding && (terms.len() == 2 || one_of) {
 						let lits = bool_lits(&terms);
 						match (lits.as_slice(), reif.forward()) {
@@ -1493,21 +1563,21 @@ where
 					}
 				}
 				BoolShape::AtMostOne => {
-					census::record(slv, self, &terms, "bool-atmostone");
+					census::record(slv, self, &terms, "bool-atmostone", None);
 					if one_of && let Some(fwd) = reif.forward() {
 						let lits = bool_lits(&terms);
 						return encode::at_most_one(slv, &lits, amo, fwd);
 					}
 				}
 				BoolShape::Clause => {
-					census::record(slv, self, &terms, "bool-clause");
+					census::record(slv, self, &terms, "bool-clause", None);
 					if encoding {
 						let lits = bool_lits(&terms);
 						return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
 					}
 				}
 				BoolShape::NotEqK => {
-					census::record(slv, self, &terms, "bool-not-exactly-k");
+					census::record(slv, self, &terms, "bool-not-exactly-k", None);
 					if encoding {
 						let lits = bool_lits(&terms);
 						match (lits.as_slice(), k) {
@@ -1519,7 +1589,7 @@ where
 					}
 				}
 				BoolShape::Cardinality => {
-					census::record(slv, self, &terms, "bool-cardinality");
+					census::record(slv, self, &terms, "bool-cardinality", None);
 					if slv.encode_level() >= EncodeLevel::Cardinality
 						&& let Some(fwd) = reif.forward()
 						&& let Ok(k) = usize::try_from(k)
@@ -1533,7 +1603,7 @@ where
 					}
 				}
 				BoolShape::PseudoBoolean => {
-					census::record(slv, self, &terms, "bool-pseudoboolean");
+					census::record(slv, self, &terms, "bool-pseudoboolean", None);
 					if slv.encode_level() >= EncodeLevel::PseudoBoolean
 						&& let Some(fwd) = reif.forward()
 						&& self.comparator != LinComparator::NotEqual
@@ -1552,7 +1622,7 @@ where
 		} else if let Some((lits, term, count_rhs)) =
 			bool_count_shape(&terms, self.comparator, rhs.into())
 		{
-			census::record(slv, self, &terms, "bool-count-int");
+			census::record(slv, self, &terms, "bool-count-int", None);
 			// A bound that is a decision rather than a constant is its own
 			// level, because reading a network in both directions is its own
 			// encoding. A fully reified constraint is still left to the
@@ -1575,9 +1645,9 @@ where
 			&& s1.abs() == 1
 			&& s0 != s1
 		{
-			census::record(slv, self, &terms, "difference-logic");
+			census::record(slv, self, &terms, "difference-logic", None);
 		} else {
-			census::record(slv, self, &terms, "others");
+			census::record(slv, self, &terms, "others", None);
 		}
 
 		let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
@@ -1687,8 +1757,8 @@ mod tests {
 		IntVal,
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, LinComparator, LinearScheduling, NormalizedRhs, TermPart,
-			UniqueSolution, admits_one_solution, bezout, bool_shape, count_reading,
-			encode::decision_clauses, gcd, normalize_rhs, unique_assignment,
+			UniqueSolution, admits_one_solution, bezout, bool_shape, census, count_reading,
+			encode::decision_clauses, gcd, injective_parts, normalize_rhs, unique_assignment,
 		},
 		lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding},
 		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp, view::View},
@@ -3978,6 +4048,77 @@ mod tests {
 		assert_eq!(gcd(7, 13), 1);
 		// The magnitude of `IntVal::MIN` is not representable as an `IntVal`.
 		assert_eq!(gcd(IntVal::MIN.unsigned_abs(), 0), 1 << 63);
+	}
+
+	#[test]
+	fn test_injective_parts() {
+		let part = |scale: IntVal, min: IntVal, max: IntVal| TermPart {
+			max,
+			min,
+			offset: 0,
+			scale,
+		};
+		// A lookup into a `96 × 20` array flattens to `xy = 20·x + y`, which
+		// normalisation states as `xy - 20·x - y = 0`.
+		let lookup = [part(1, 0, 1919), part(-20, 0, 95), part(-1, 0, 19)];
+		assert_eq!(
+			injective_parts(lookup, LinComparator::Equal),
+			Some(census::Injective {
+				d: 20,
+				dom_x: 96,
+				dom_xy: 1920,
+				span_y: 19,
+			})
+		);
+		// The terms may come in any order and with any signs.
+		let shuffled = [part(20, 0, 95), part(1, 0, 19), part(-1, 0, 1919)];
+		assert_eq!(
+			injective_parts(shuffled, LinComparator::Equal),
+			injective_parts(lookup, LinComparator::Equal)
+		);
+		// A `y` spanning as many values as `d` reaches the next row, so the
+		// sum is no longer injective.
+		let wide = [part(1, 0, 1919), part(-20, 0, 95), part(-1, 0, 20)];
+		assert_eq!(injective_parts(wide, LinComparator::Equal), None);
+		// Where both unit terms are narrow the narrower one is `y`.
+		let narrow = [part(1, 0, 5), part(-10, 0, 1), part(-1, 0, 3)];
+		assert_eq!(
+			injective_parts(narrow, LinComparator::Equal).map(|i| (i.span_y, i.dom_xy)),
+			Some((3, 6))
+		);
+		// Three unit coefficients are another shape.
+		let units = [part(1, 0, 5), part(-1, 0, 1), part(-1, 0, 3)];
+		assert_eq!(injective_parts(units, LinComparator::Equal), None);
+		// A scaled `y` keeps the shape as long as the values it takes stay
+		// within one row: `2·y` over `0..3` reaches `6`, below `10`.
+		let scaled = [part(1, 0, 5), part(-10, 0, 1), part(-2, 0, 3)];
+		assert_eq!(
+			injective_parts(scaled, LinComparator::Equal).map(|i| (i.d, i.span_y)),
+			Some((10, 6))
+		);
+		// `2·y` over `0..5` reaches `10`, the next row.
+		let scaled_wide = [part(1, 0, 5), part(-10, 0, 1), part(-2, 0, 5)];
+		assert_eq!(injective_parts(scaled_wide, LinComparator::Equal), None);
+		// The AVR key of elitserien, `3·contestant + hap`, once the bye value
+		// is gone from `hap` and it is a Boolean view `2·b + 1`.
+		let avr = [part(3, 1, 14), part(2, 0, 1), part(-1, 4, 45)];
+		assert_eq!(
+			injective_parts(avr, LinComparator::Equal),
+			Some(census::Injective {
+				d: 3,
+				dom_x: 14,
+				dom_xy: 42,
+				span_y: 2,
+			})
+		);
+		// Two coefficients as wide as each other leave no unit term for `xy`
+		// unless the third is one, and then the scaled term reaches the next
+		// row.
+		let tied = [part(3, 0, 5), part(3, 0, 1), part(-1, 0, 20)];
+		assert_eq!(injective_parts(tied, LinComparator::Equal), None);
+		// Only an equality is the lookup.
+		assert_eq!(injective_parts(lookup, LinComparator::LessEq), None);
+		assert_eq!(injective_parts(lookup, LinComparator::NotEqual), None);
 	}
 
 	#[test]

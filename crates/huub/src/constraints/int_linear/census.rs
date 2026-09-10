@@ -12,16 +12,27 @@
 //! the shapes it names are the ones an encoding would be chosen against. This
 //! module only names the columns and writes the file.
 //!
+//! Besides the arm, each row describes the terms two more ways that a rewrite
+//! would be chosen against: the groups of Boolean terms that share a
+//! coefficient or a common divisor, which a rewrite could collect into one sum
+//! decision, and the injective ternary shape `xy = d·x + y`, which the
+//! flattening of a multi-dimensional array lookup produces.
+//!
 //! Instrumentation; delete this module together with its call sites in
 //! [`IntLinear::to_solver`](crate::constraints::int_linear::IntLinear) and
 //! [`Lowerer`](crate::lower::Lowerer).
 
 use std::{
+	cmp::Reverse,
+	collections::BTreeMap,
 	env,
 	fs::File,
+	hash::{Hash, Hasher},
 	io::{BufWriter, Write},
 	sync::{LazyLock, Mutex},
 };
+
+use rustc_hash::FxHasher;
 
 use crate::{
 	IntVal,
@@ -45,11 +56,23 @@ static CENSUS: LazyLock<Option<Mutex<Writer>>> = LazyLock::new(|| {
 	writeln!(
 		out,
 		"arm,reif,cmp,n,types,max_domain,coef_min,coef_max,\
-		 n_bool,bool_min,bool_max,int_scale,int_domain"
+		 n_bool,bool_min,bool_max,int_scale,int_domain,\
+		 coef_distinct,group_equal,group_hash,group_div_d,group_div,group_div_quot,\
+		 inj_d,inj_span_y,inj_dom_xy,inj_dom_x"
 	)
 	.unwrap_or_else(|e| panic!("unable to write the census file `{path}`: {e}"));
 	Some(Mutex::new(Writer { out, path, rows: 0 }))
 });
+
+/// The largest divisor sought by trial division when grouping coefficients.
+///
+/// Trial division runs up to the square root of a coefficient, so every
+/// divisor of a coefficient below the square of this limit is found, and
+/// above it only the divisors up to the limit and their cofactors are. The
+/// pool's coefficients sit far below the square, and a census that spends its
+/// time factoring a handful of wide weights is worse than one that misses a
+/// large prime factor of them.
+const DIVISOR_LIMIT: IntVal = 1 << 20;
 
 /// How many rows are buffered before the census is flushed to disk.
 const FLUSH_INTERVAL: u64 = 4096;
@@ -70,6 +93,8 @@ struct CensusRow {
 	coef_min: IntVal,
 	/// The comparator: `0` for `<=`, `1` for `=`, and `2` for `!=`.
 	cmp: u8,
+	/// The groups of Boolean terms a rewrite could collect.
+	groups: Groups,
 	/// The domain of the first non-Boolean term, or `0` where there is none.
 	///
 	/// Only meaningful together with [`CensusRow::n`] and
@@ -89,6 +114,61 @@ struct CensusRow {
 	reif: u8,
 	/// The term types: `0` all-Boolean, `1` all-integer, and `2` mixed.
 	types: u8,
+}
+
+/// The groups of Boolean terms that a rewrite could collect into one sum
+/// decision: the terms sharing a coefficient, and the terms sharing a divisor.
+///
+/// Instrumentation; delete with this module.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Groups {
+	/// The number of distinct coefficient magnitudes among the Boolean terms.
+	distinct: usize,
+	/// The number of Boolean terms divisible by [`Groups::div_d`], or `0`
+	/// where no divisor above one is shared by two terms.
+	div: usize,
+	/// The divisor above one that the most Boolean terms share, the largest
+	/// among ties, or `0` where none is. Sought only where the coefficients
+	/// differ, since with one coefficient the group is
+	/// [`Groups::equal`].
+	div_d: IntVal,
+	/// The sum of the coefficients in the divisor group after division, which
+	/// is the greatest value the sum decision that group would define takes.
+	div_quot: IntVal,
+	/// The number of Boolean terms in the largest equal-coefficient group, or
+	/// `0` where there is no Boolean term.
+	equal: usize,
+	/// An order-independent hash of the literals in the largest
+	/// equal-coefficient group, the group with the smallest coefficient among
+	/// ties, so that a group repeated across constraints can be counted once.
+	/// A literal and its negation hash differently, so a group and its
+	/// complement are two groups.
+	/// Deterministic across runs, so the same group hashes the same in every
+	/// census.
+	hash: u64,
+}
+
+/// The description of `xy = d·x + s·y` where the values `s·y` takes span
+/// fewer than `d`, as the census reports it.
+///
+/// The term `d·x + s·y` is injective: every value it takes is reached by
+/// exactly one pair `(x, y)`, so `x` and `y` could be read off `xy` and back
+/// value by value, where a bounds propagator sees only the bounds. `s` is one
+/// for a lookup as MiniZinc flattens it, and the step between two values
+/// where the model layer has narrowed `y` to a Boolean view.
+///
+/// Instrumentation; delete with this module.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Injective {
+	/// The coefficient of `x`, as a magnitude.
+	pub(crate) d: IntVal,
+	/// The number of values `x` ranges over.
+	pub(crate) dom_x: IntVal,
+	/// The number of values `xy` ranges over.
+	pub(crate) dom_xy: IntVal,
+	/// The span of the values `s·y` takes, which is below `d`; the number of
+	/// values `y` ranges over less one where `s` is one.
+	pub(crate) span_y: IntVal,
 }
 
 /// The census file, and the state needed to keep it consistent.
@@ -112,7 +192,7 @@ fn describe<OF: OverflowMode>(
 	lin: &IntLinear<OF>,
 	terms: &[solver::View<IntVal>],
 ) -> CensusRow {
-	let mut bools = 0_usize;
+	let mut bools = Vec::new();
 	let mut bool_min = IntVal::MAX;
 	let mut bool_max = IntVal::MIN;
 	let mut coef_min = IntVal::MAX;
@@ -127,9 +207,9 @@ fn describe<OF: OverflowMode>(
 	for v in terms {
 		let scale = match v.0 {
 			IntView::Bool(bv) => {
-				bools += 1;
 				max_domain = max_domain.max(2);
 				let scale = bv.scale.get();
+				bools.push((bv.var, scale.saturating_abs()));
 				bool_min = bool_min.min(scale);
 				bool_max = bool_max.max(scale);
 				scale
@@ -162,7 +242,7 @@ fn describe<OF: OverflowMode>(
 	}
 	// A constraint with no Boolean term leaves the two bounds at their sentinel
 	// values, which no reader should mistake for coefficients.
-	if bools == 0 {
+	if bools.is_empty() {
 		(bool_min, bool_max) = (0, 0);
 	}
 	CensusRow {
@@ -175,19 +255,20 @@ fn describe<OF: OverflowMode>(
 			LinComparator::Equal => 1,
 			LinComparator::NotEqual => 2,
 		},
+		groups: groups(&bools),
 		int_domain,
 		int_scale,
 		max_domain,
 		n: terms.len(),
-		n_bool: bools,
+		n_bool: bools.len(),
 		reif: match lin.reif {
 			None => 0,
 			Some(Reification::ImpliedBy(_)) => 1,
 			Some(Reification::ReifiedBy(_)) => 2,
 		},
-		types: if bools == terms.len() {
+		types: if bools.len() == terms.len() {
 			0
-		} else if bools == 0 {
+		} else if bools.is_empty() {
 			1
 		} else {
 			2
@@ -211,8 +292,83 @@ pub(crate) fn flush() {
 		.unwrap_or_else(|e| panic!("unable to write the census file `{path}`: {e}"));
 }
 
+/// The groups among Boolean terms given as their decision and the magnitude of
+/// their coefficient.
+///
+/// Generic over the decision so that the grouping can be checked without a
+/// solver.
+///
+/// Instrumentation; delete with this module.
+fn groups<D: Hash>(bools: &[(D, IntVal)]) -> Groups {
+	let mut by_coef: BTreeMap<IntVal, Vec<&D>> = BTreeMap::new();
+	for (var, coef) in bools {
+		by_coef.entry(*coef).or_default().push(var);
+	}
+	let (equal, hash) = by_coef
+		.iter()
+		.max_by_key(|(coef, vars)| (vars.len(), Reverse(**coef)))
+		.map_or((0, 0), |(_, vars)| {
+			let hash = vars
+				.iter()
+				.map(|var| {
+					let mut hasher = FxHasher::default();
+					var.hash(&mut hasher);
+					hasher.finish()
+				})
+				.fold(0, u64::wrapping_add);
+			(vars.len(), hash)
+		});
+
+	// Every divisor above one of every coefficient, with the number of terms it
+	// divides and the sum of their quotients. Only sought where the
+	// coefficients differ, since with one coefficient the divisor group is the
+	// equal group. A coefficient divides itself, and the cofactor of a
+	// divisor found below the square root is a divisor above it.
+	let mut by_div: BTreeMap<IntVal, (usize, IntVal)> = BTreeMap::new();
+	if by_coef.len() >= 2 {
+		let mut tally = |d: IntVal, count: usize, quotient: IntVal| {
+			let (n, q) = by_div.entry(d).or_default();
+			*n += count;
+			*q = q.saturating_add(quotient.saturating_mul(count as IntVal));
+		};
+		for (&coef, vars) in &by_coef {
+			if coef < 2 {
+				continue;
+			}
+			tally(coef, vars.len(), 1);
+			let mut d = 2;
+			while d <= DIVISOR_LIMIT && d * d <= coef {
+				if coef % d == 0 {
+					tally(d, vars.len(), coef / d);
+					if coef / d != d {
+						tally(coef / d, vars.len(), d);
+					}
+				}
+				d += 1;
+			}
+		}
+	}
+	let (div_d, div, div_quot) = by_div
+		.iter()
+		.filter(|(_, (count, _))| *count >= 2)
+		.max_by_key(|(d, (count, _))| (*count, **d))
+		.map_or((0, 0, 0), |(&d, &(count, quotient))| (d, count, quotient));
+
+	Groups {
+		distinct: by_coef.len(),
+		div,
+		div_d,
+		div_quot,
+		equal,
+		hash,
+	}
+}
+
 /// Record one row for the given constraint under the arm it was classified as,
 /// if the census is enabled.
+///
+/// The injective description belongs to the `injective-ternary` arm alone;
+/// every other arm passes [`None`] and reports zeros in those columns.
 ///
 /// Instrumentation; delete with this module.
 pub(crate) fn record<OF: OverflowMode>(
@@ -220,16 +376,23 @@ pub(crate) fn record<OF: OverflowMode>(
 	lin: &IntLinear<OF>,
 	terms: &[solver::View<IntVal>],
 	arm: &'static str,
+	injective: Option<Injective>,
 ) {
 	let Some(census) = CENSUS.as_ref() else {
 		return;
 	};
 	let row = describe(slv, lin, terms);
+	let inj = injective.unwrap_or(Injective {
+		d: 0,
+		dom_x: 0,
+		dom_xy: 0,
+		span_y: 0,
+	});
 	let mut census = census.lock().unwrap_or_else(|e| e.into_inner());
 	let Writer { out, path, rows } = &mut *census;
 	writeln!(
 		out,
-		"{arm},{},{},{},{},{},{},{},{},{},{},{},{}",
+		"{arm},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
 		row.reif,
 		row.cmp,
 		row.n,
@@ -241,12 +404,93 @@ pub(crate) fn record<OF: OverflowMode>(
 		row.bool_min,
 		row.bool_max,
 		row.int_scale,
-		row.int_domain
+		row.int_domain,
+		row.groups.distinct,
+		row.groups.equal,
+		row.groups.hash,
+		row.groups.div_d,
+		row.groups.div,
+		row.groups.div_quot,
+		inj.d,
+		inj.span_y,
+		inj.dom_xy,
+		inj.dom_x,
 	)
 	.unwrap_or_else(|e| panic!("unable to write the census file `{path}`: {e}"));
 	*rows += 1;
 	if *rows % FLUSH_INTERVAL == 0 {
 		out.flush()
 			.unwrap_or_else(|e| panic!("unable to write the census file `{path}`: {e}"));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::constraints::int_linear::census::{Groups, groups};
+
+	#[test]
+	fn test_groups_divisor_with_the_most_terms() {
+		// `2x₁ + 4x₂ + 6x₃ + 9x₄`: the divisor 2 reaches three terms, 3 reaches
+		// two, and the quotients under 2 sum to `1 + 2 + 3`.
+		let g = groups(&[(1_u32, 2), (2, 4), (3, 6), (4, 9)]);
+		assert_eq!(
+			g,
+			Groups {
+				distinct: 4,
+				div: 3,
+				div_d: 2,
+				div_quot: 6,
+				equal: 1,
+				hash: g.hash,
+			}
+		);
+	}
+
+	#[test]
+	fn test_groups_equal_coefficients_are_not_a_divisor_group() {
+		// With one coefficient the divisor group would be the whole
+		// constraint again, so it is not sought; the equal group is reported.
+		let g = groups(&[(1_u32, 6), (2, 6), (3, 6)]);
+		assert_eq!(g.distinct, 1);
+		assert_eq!(g.equal, 3);
+		assert_eq!((g.div_d, g.div, g.div_quot), (0, 0, 0));
+	}
+
+	#[test]
+	fn test_groups_hash_ignores_order_and_coefficient_ties() {
+		// The largest equal group is the pair with coefficient 3; the hash
+		// depends on which decisions it holds and not on their order.
+		let a = groups(&[(1_u32, 3), (2, 3), (3, 5)]);
+		let b = groups(&[(2_u32, 3), (3, 5), (1, 3)]);
+		assert_eq!(a.equal, 2);
+		assert_eq!(a.hash, b.hash);
+		// A different pair hashes differently.
+		let c = groups(&[(1_u32, 3), (4, 3), (3, 5)]);
+		assert_ne!(a.hash, c.hash);
+		// Among equal-sized groups the smaller coefficient is taken.
+		let d = groups(&[(1_u32, 3), (2, 3), (3, 5), (4, 5)]);
+		assert_eq!(d.hash, a.hash);
+	}
+
+	#[test]
+	fn test_groups_largest_divisor_among_ties() {
+		// `4x₁ + 8x₂ + 6x₃`: the divisor 2 reaches three terms and 4 reaches
+		// two, so 2 wins outright.
+		let g = groups(&[(1_u32, 4), (2, 8), (3, 6)]);
+		assert_eq!((g.div_d, g.div, g.div_quot), (2, 3, 2 + 4 + 3));
+		// `4x₁ + 8x₂`: both 2 and 4 reach both terms, and the larger divisor is
+		// taken, leaving the smaller quotients.
+		let g = groups(&[(1_u32, 4), (2, 8)]);
+		assert_eq!((g.div_d, g.div, g.div_quot), (4, 2, 1 + 2));
+	}
+
+	#[test]
+	fn test_groups_none() {
+		assert_eq!(groups::<u32>(&[]), Groups::default());
+		// Unit coefficients have no divisor above one.
+		let g = groups(&[(1_u32, 1), (2, 1), (3, 2)]);
+		assert_eq!(g.distinct, 2);
+		assert_eq!(g.equal, 2);
+		assert_eq!(g.div, 0);
 	}
 }
