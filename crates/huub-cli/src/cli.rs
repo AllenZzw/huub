@@ -36,6 +36,8 @@ const CLI_SECTION_INIT: &str = "Initialization Options";
 const CLI_SECTION_PROCESSING: &str = "Preprocessing/Inprocessing Options";
 /// Help heading used for search flags.
 const CLI_SECTION_SEARCH: &str = "Search Options";
+/// Default value for the `--collect-min` flag.
+const DEFAULT_COLLECT_MIN: usize = 4;
 /// Default value for the `--cadical-conditioning` flag.
 const DEFAULT_CONDITIONING: bool = false;
 /// Default value for the `--count-budget` flag.
@@ -204,6 +206,15 @@ pub struct Cli<'a> {
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
 	pub(crate) count_budget: usize,
+	/// Gather the Boolean terms of a linear constraint that share a
+	/// coefficient into a sum decision, defined by its own counting
+	/// constraint, before the constraint is encoded or given to a propagator.
+	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::Off, help_heading = CLI_SECTION_INIT)]
+	pub(crate) collect_terms: CliCollectTerms,
+	/// Least number of terms with one coefficient that `--collect-terms`
+	/// gathers into a sum decision.
+	#[arg(long, value_name = "terms", default_value_t = DEFAULT_COLLECT_MIN, help_heading = CLI_SECTION_INIT)]
+	pub(crate) collect_min: usize,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -255,6 +266,16 @@ pub(crate) enum CliAtMostOneEncoding {
 	/// The literals on a grid, with the constraint stated over its rows and
 	/// its columns.
 	Product,
+}
+
+/// Rules for gathering like terms exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliCollectTerms {
+	/// Leave every constraint as it is.
+	Off,
+	/// Gather the Boolean terms that share a coefficient, largest group
+	/// first.
+	Equal,
 }
 
 /// Boolean linear encoding levels exposed through the CLI.
@@ -389,6 +410,8 @@ impl<'a> Cli<'a> {
 			encode_amo: self.encode_amo,
 			encode_pb: self.encode_pb,
 			count_budget: self.count_budget,
+			collect_terms: self.collect_terms,
+			collect_min: self.collect_min,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -446,6 +469,8 @@ impl Debug for Cli<'_> {
 			.field("encode_amo", &self.encode_amo)
 			.field("encode_pb", &self.encode_pb)
 			.field("count_budget", &self.count_budget)
+			.field("collect_terms", &self.collect_terms)
+			.field("collect_min", &self.collect_min)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)

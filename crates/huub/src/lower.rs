@@ -79,6 +79,25 @@ pub enum AtMostOneEncoding {
 	Product,
 }
 
+/// Whether the Boolean terms of a linear constraint that share a coefficient
+/// are gathered into a sum decision before the constraint is lowered.
+///
+/// A group of `m` terms with coefficient `c` becomes the one term `c·y` with
+/// `y` in `0..=m`, defined by the count `Σ xᵢ = y`, which is a shape the
+/// cardinality networks state into the decision. The residual constraint over
+/// the sum decisions and the terms left out is then shorter and, where the
+/// coefficients differed only by their groups, no longer pseudo-Boolean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CollectTerms {
+	/// Leave every constraint as it is.
+	Off,
+	/// Gather the terms that share a coefficient, largest group first, where
+	/// the group reaches [`collect_min`](Lowerer::collect_min) terms and the
+	/// constraint is not already a count of literals.
+	Equal,
+}
+
 /// How much of the Boolean linear constraint population is turned into clauses
 /// during lowering, rather than being left to a propagator.
 ///
@@ -155,6 +174,15 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// methods for the lowering process.
 	#[builder(start_fn)]
 	origin: Origin,
+	/// The least number of Boolean terms with one coefficient that
+	/// [`collect_terms`](Lowerer::collect_terms) gathers into a sum decision.
+	#[builder(default = Lowerer::DEFAULT_COLLECT_MIN)]
+	collect_min: usize,
+	/// Whether the Boolean terms of a linear constraint that share a
+	/// coefficient are gathered into a sum decision before the constraint is
+	/// lowered.
+	#[builder(default = Lowerer::DEFAULT_COLLECT_TERMS)]
+	collect_terms: CollectTerms,
 	/// Whether to enable the globally blocked clause elimination (conditioning)
 	#[builder(default = Lowerer::DEFAULT_CONDITIONING)]
 	conditioning: bool,
@@ -282,6 +310,9 @@ trait LoweringActions {
 		meaning: IntLitMeaning,
 	) -> Option<solver::View<bool>>;
 
+	/// Create a new integer decision in the [`Solver`] over the given domain.
+	fn new_int_decision(&mut self, domain: IntSet) -> solver::View<IntVal>;
+
 	/// Create a new trailed integer value that will be usable in the
 	/// [`Solver`].
 	fn new_trailed(&mut self, init: u64) -> Trailed<u64>;
@@ -302,13 +333,8 @@ pub struct LoweringContext<'a> {
 	/// Note that this is not a [`Solver`] object itself, but rather a
 	/// [`LoweringActions`] trait object to avoid generic parameters.
 	slv: &'a mut dyn LoweringActions,
-	/// How much of the Boolean linear constraint population to turn into
-	/// clauses rather than leave to a propagator.
-	encode: EncodeLevel,
-	/// The encoding that the at-most-one family is stated with.
-	encode_amo: AtMostOneEncoding,
-	/// The encoding that pseudo-Boolean constraints are stated with.
-	encode_pb: PseudoBooleanEncoding,
+	/// The choices that decide how each constraint is lowered.
+	options: LoweringOptions,
 	/// The mapping from decision variables in the [`Model`] to the
 	/// corresponding view in the [`Solver`].
 	map: &'a LoweringMap,
@@ -356,6 +382,33 @@ pub(crate) struct LoweringMapBuilder {
 	pub(crate) int_eager_limit: usize,
 	/// Map of integer decisions to integer views.
 	pub(crate) int_map: Vec<Option<solver::View<IntVal>>>,
+}
+
+/// The choices that decide how each constraint is lowered: what is encoded,
+/// with which networks, under what budget, and whether like terms are
+/// gathered first.
+///
+/// One value is read from the [`Lowerer`] and handed to the
+/// [`LoweringContext`], so that the constraints see the configuration as one
+/// thing rather than as a run of arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LoweringOptions {
+	/// The least number of Boolean terms with one coefficient that
+	/// [`LoweringOptions::collect_terms`] gathers into a sum decision.
+	pub(crate) collect_min: usize,
+	/// Whether the Boolean terms of a linear constraint that share a
+	/// coefficient are gathered into a sum decision before it is lowered.
+	pub(crate) collect_terms: CollectTerms,
+	/// The number of clauses that one lowering states as counting networks
+	/// before it leaves the counts that follow to their propagators.
+	pub(crate) count_budget: usize,
+	/// How much of the Boolean linear constraint population to turn into
+	/// clauses rather than leave to a propagator.
+	pub(crate) encode: EncodeLevel,
+	/// The encoding that the at-most-one family is stated with.
+	pub(crate) encode_amo: AtMostOneEncoding,
+	/// The encoding that pseudo-Boolean constraints are stated with.
+	pub(crate) encode_pb: PseudoBooleanEncoding,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -644,6 +697,16 @@ impl GoalPolarity {
 }
 
 impl Lowerer {
+	/// The default value when [`collect_min`](Lowerer::collect_min) is not
+	/// explicitly set.
+	///
+	/// Two terms with one coefficient are a pair the residual constraint can
+	/// carry as they are; three are where a sum decision and its count start
+	/// to shorten it.
+	pub const DEFAULT_COLLECT_MIN: usize = 3;
+	/// The default value when [`collect_terms`](Lowerer::collect_terms) is not
+	/// explicitly set.
+	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::Off;
 	/// The default value when [`conditioning`](Lowerer::conditioning) is not
 	/// explicitly set.
 	pub const DEFAULT_CONDITIONING: bool = false;
@@ -794,6 +857,8 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 
 		let (mut slv, map) = LowererComplete {
 			origin: &mut model,
+			collect_min: complete.collect_min,
+			collect_terms: complete.collect_terms,
 			conditioning: complete.conditioning,
 			count_budget: complete.count_budget,
 			encode: complete.encode,
@@ -863,6 +928,8 @@ impl LowererComplete<&mut Model> {
 	{
 		let LowererComplete {
 			origin: model,
+			collect_min,
+			collect_terms,
 			conditioning,
 			count_budget,
 			encode,
@@ -955,10 +1022,14 @@ impl LowererComplete<&mut Model> {
 			&mut slv,
 			&map,
 			&model.trail,
-			encode,
-			encode_amo,
-			encode_pb,
-			count_budget,
+			LoweringOptions {
+				collect_min,
+				collect_terms,
+				count_budget,
+				encode,
+				encode_amo,
+				encode_pb,
+			},
 		);
 		let lowered = model
 			.constraints
@@ -1041,20 +1112,32 @@ impl<'a> LoweringContext<'a> {
 		Nogood::from_solver_views(sink)
 	}
 
+	/// The least number of Boolean terms with one coefficient that
+	/// [`LoweringContext::collect_terms`] gathers into a sum decision.
+	pub(crate) fn collect_min(&self) -> usize {
+		self.options.collect_min
+	}
+
+	/// Whether the Boolean terms of a linear constraint that share a
+	/// coefficient are gathered into a sum decision before it is lowered.
+	pub(crate) fn collect_terms(&self) -> CollectTerms {
+		self.options.collect_terms
+	}
+
 	/// The encoding that the at-most-one family is stated with.
 	pub(crate) fn encode_amo(&self) -> AtMostOneEncoding {
-		self.encode_amo
+		self.options.encode_amo
 	}
 
 	/// The amount of the Boolean linear constraint population that is to be
 	/// turned into clauses rather than left to a propagator.
 	pub(crate) fn encode_level(&self) -> EncodeLevel {
-		self.encode
+		self.options.encode
 	}
 
 	/// The encoding that pseudo-Boolean constraints are stated with.
 	pub(crate) fn encode_pb(&self) -> PseudoBooleanEncoding {
-		self.encode_pb
+		self.options.encode_pb
 	}
 
 	/// Read a trailed value from the [`Model`] trail.
@@ -1062,24 +1145,20 @@ impl<'a> LoweringContext<'a> {
 		T::from_bytes(self.trail[i.index as usize])
 	}
 
-	/// Create a lowering context for a solver, a mapping, and a trail snapshot.
+	/// Create a lowering context for a solver, a mapping, a trail snapshot, and
+	/// the choices that decide how each constraint is lowered.
 	pub(crate) fn new<O: ExternalPropagation>(
 		slv: &'a mut Solver<O>,
 		map: &'a LoweringMap,
 		trail: &'a [[u8; 8]],
-		encode: EncodeLevel,
-		encode_amo: AtMostOneEncoding,
-		encode_pb: PseudoBooleanEncoding,
-		count_budget: usize,
+		options: LoweringOptions,
 	) -> Self {
 		Self {
 			slv,
-			encode,
-			encode_amo,
-			encode_pb,
+			options,
 			map,
 			error: None,
-			count_budget,
+			count_budget: options.count_budget,
 			trail,
 		}
 	}
@@ -1099,6 +1178,14 @@ impl<'a> LoweringContext<'a> {
 			.new_var_range(len)
 			.map(|v| solver::Decision(v.into()).into())
 			.collect()
+	}
+
+	/// Create a new integer decision for the [`Solver`] over the given domain.
+	///
+	/// A domain of one or two values is represented as a constant or as a
+	/// Boolean view rather than as a full integer decision.
+	pub fn new_int_decision(&mut self, domain: impl Into<IntSet>) -> solver::View<IntVal> {
+		self.slv.new_int_decision(domain.into())
 	}
 
 	/// Map a [`model::View`] to its corresponding [`solver::View`].
@@ -1585,6 +1672,10 @@ impl<Sat: ExternalPropagation> LoweringActions for Solver<Sat> {
 		meaning: IntLitMeaning,
 	) -> Option<solver::View<bool>> {
 		var.try_lit(self, meaning)
+	}
+
+	fn new_int_decision(&mut self, domain: IntSet) -> solver::View<IntVal> {
+		self.new_int_decision(domain).view()
 	}
 
 	fn new_trailed(&mut self, init: u64) -> Trailed<u64> {

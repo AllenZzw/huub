@@ -37,8 +37,7 @@ use rustc_hash::FxHasher;
 use crate::{
 	IntVal,
 	actions::IntInspectionActions,
-	constraints::int_linear::{IntLinear, LinComparator, Reification},
-	helpers::overflow::OverflowMode,
+	constraints::int_linear::LinComparator,
 	lower::LoweringContext,
 	solver::{self, view::integer::IntView},
 };
@@ -187,9 +186,10 @@ struct Writer {
 /// term from the solver being built.
 ///
 /// Instrumentation; delete with this module.
-fn describe<OF: OverflowMode>(
+fn describe(
 	slv: &LoweringContext<'_>,
-	lin: &IntLinear<OF>,
+	comparator: LinComparator,
+	reified: Option<bool>,
 	terms: &[solver::View<IntVal>],
 ) -> CensusRow {
 	let mut bools = Vec::new();
@@ -250,7 +250,7 @@ fn describe<OF: OverflowMode>(
 		bool_min,
 		coef_max,
 		coef_min,
-		cmp: match lin.comparator {
+		cmp: match comparator {
 			LinComparator::LessEq => 0,
 			LinComparator::Equal => 1,
 			LinComparator::NotEqual => 2,
@@ -261,10 +261,10 @@ fn describe<OF: OverflowMode>(
 		max_domain,
 		n: terms.len(),
 		n_bool: bools.len(),
-		reif: match lin.reif {
+		reif: match reified {
 			None => 0,
-			Some(Reification::ImpliedBy(_)) => 1,
-			Some(Reification::ReifiedBy(_)) => 2,
+			Some(false) => 1,
+			Some(true) => 2,
 		},
 		types: if bools.len() == terms.len() {
 			0
@@ -367,13 +367,16 @@ fn groups<D: Hash>(bools: &[(D, IntVal)]) -> Groups {
 /// Record one row for the given constraint under the arm it was classified as,
 /// if the census is enabled.
 ///
-/// The injective description belongs to the `injective-ternary` arm alone;
-/// every other arm passes [`None`] and reports zeros in those columns.
+/// `reified` is [`None`] for a plain constraint, `Some(false)` for a
+/// half-reified one, and `Some(true)` for a fully reified one. The injective
+/// description belongs to the `injective-ternary` arm alone; every other arm
+/// passes [`None`] and reports zeros in those columns.
 ///
 /// Instrumentation; delete with this module.
-pub(crate) fn record<OF: OverflowMode>(
+pub(crate) fn record(
 	slv: &LoweringContext<'_>,
-	lin: &IntLinear<OF>,
+	comparator: LinComparator,
+	reified: Option<bool>,
 	terms: &[solver::View<IntVal>],
 	arm: &'static str,
 	injective: Option<Injective>,
@@ -381,7 +384,7 @@ pub(crate) fn record<OF: OverflowMode>(
 	let Some(census) = CENSUS.as_ref() else {
 		return;
 	};
-	let row = describe(slv, lin, terms);
+	let row = describe(slv, comparator, reified, terms);
 	let inj = injective.unwrap_or(Injective {
 		d: 0,
 		dom_x: 0,

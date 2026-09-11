@@ -37,7 +37,10 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	lower::{AtMostOneEncoding, EncodeLevel, LoweringError, PseudoBooleanEncoding, ReduceType},
+	lower::{
+		AtMostOneEncoding, CollectTerms, EncodeLevel, LoweringError, PseudoBooleanEncoding,
+		ReduceType,
+	},
 	model::deserialize::{
 		Goal,
 		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
@@ -54,8 +57,8 @@ use tracing::{subscriber::set_default, warn};
 pub use crate::cli::Cli;
 use crate::{
 	cli::{
-		CliAtMostOneEncoding, CliEncodeLevel, CliPseudoBooleanEncoding, CliReduceType,
-		CliSearchStrategy, CliSearchTrigger,
+		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliPseudoBooleanEncoding,
+		CliReduceType, CliSearchStrategy, CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -103,6 +106,15 @@ impl From<CliAtMostOneEncoding> for AtMostOneEncoding {
 	}
 }
 
+impl From<CliCollectTerms> for CollectTerms {
+	fn from(value: CliCollectTerms) -> Self {
+		match value {
+			CliCollectTerms::Off => CollectTerms::Off,
+			CliCollectTerms::Equal => CollectTerms::Equal,
+		}
+	}
+}
+
 impl<'a> Cli<'a> {
 	/// Run the Huub solver in accordance to the given command line arguments.
 	pub fn run(&mut self) -> Result<(), String> {
@@ -140,6 +152,8 @@ impl<'a> Cli<'a> {
 			.encode_amo(self.encode_amo.into())
 			.encode_pb(self.encode_pb.into())
 			.count_budget(self.count_budget)
+			.collect_terms(self.collect_terms.into())
+			.collect_min(self.collect_min)
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -528,7 +542,9 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding, ReduceType};
+	use huub::lower::{
+		AtMostOneEncoding, CollectTerms, EncodeLevel, Lowerer, PseudoBooleanEncoding, ReduceType,
+	};
 
 	use crate::cli::{Cli, CliReduceType};
 
@@ -556,6 +572,11 @@ mod tests {
 			Lowerer::DEFAULT_ENCODE_PB
 		);
 		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
+		assert_eq!(
+			CollectTerms::from(cli.collect_terms),
+			Lowerer::DEFAULT_COLLECT_TERMS
+		);
+		assert_eq!(cli.collect_min, Lowerer::DEFAULT_COLLECT_MIN);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);
 		assert_eq!(cli.cadical.conditioning, Lowerer::DEFAULT_CONDITIONING);

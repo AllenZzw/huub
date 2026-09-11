@@ -12,6 +12,7 @@
 //! (value consistency for `≠`), together with their reified variants.
 
 pub(crate) mod census;
+mod collect;
 pub(crate) mod encode;
 mod le_bounds;
 mod le_slack;
@@ -41,7 +42,7 @@ use crate::{
 		NO_REASON, Propagator, SimplificationStatus, reason_ty,
 	},
 	helpers::overflow::{OverflowMode, OverflowPossible},
-	lower::{EncodeLevel, LoweringContext, LoweringError},
+	lower::{CollectTerms, EncodeLevel, LoweringContext, LoweringError},
 	model::{self, expressions::proposition::PropositionConstraint},
 	solver::{
 		self, Decision, IntLitMeaning, Polarity, queue::PriorityLevel, view::integer::IntView,
@@ -700,6 +701,282 @@ fn injective_ternary(
 		term_part(slv, t2)?,
 	];
 	injective_parts(parts, comparator)
+}
+
+/// Lower a normalized linear constraint over solver views: classify its shape,
+/// encode it where the level admits, and post the propagators otherwise.
+///
+/// The terms carry no offset and no common divisor, which
+/// [`IntLinear::normalize`] has folded into `rhs`, so that the shapes can be
+/// read off the coefficients. `r` and `full_reif` are the reification literal
+/// and whether it asks for the converse direction as well.
+///
+/// [`IntLinear::normalize`]: IntLinear
+fn lower_normalized(
+	slv: &mut LoweringContext<'_>,
+	terms: Vec<solver::View<IntVal>>,
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	r: Option<solver::View<bool>>,
+	full_reif: bool,
+	scheduling: LinearScheduling,
+) -> Result<(), LoweringError> {
+	let reified = r.map(|_| full_reif);
+
+	// The shape of the constraint, asked for in the order that an encoding
+	// would have to be chosen in, so that each arm is the place its encoding
+	// will hang off. Every constraint takes exactly one arm; the arms that
+	// carry no encoding yet fall through to the propagators below.
+	if let Some(solution) = unique_two_term_solution(slv, &terms, comparator, rhs) {
+		// The domains admit at most one solution, so the constraint states a
+		// conjunction of two equality literals rather than a sum, and a handful
+		// of clauses says all of it.
+		census::record(
+			slv,
+			comparator,
+			reified,
+			&terms,
+			match comparator {
+				LinComparator::Equal => "unique-eq",
+				LinComparator::NotEqual => "unique-ne",
+				_ => unreachable!("a unique solution is only sought for `=` and `!=`"),
+			},
+			None,
+		);
+		// The equality literals are only asked for once the level admits
+		// this shape, because asking for one creates it in the solver.
+		if slv.encode_level() >= EncodeLevel::UniqueTwoTerm {
+			let assignment = match solution {
+				UniqueSolution::Assignment(vals) => Some([
+					terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
+					terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
+				]),
+				UniqueSolution::Unsatisfiable => None,
+			};
+			return if comparator == LinComparator::Equal {
+				match (assignment, r) {
+					(Some([e0, e1]), None) => {
+						slv.add_clause([e0])?;
+						slv.add_clause([e1])
+					}
+					(Some([e0, e1]), Some(r)) => {
+						slv.add_clause([!r, e0])?;
+						slv.add_clause([!r, e1])?;
+						if full_reif {
+							slv.add_clause([!e0, !e1, r])
+						} else {
+							Ok(())
+						}
+					}
+					(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
+					(None, Some(r)) => slv.add_clause([!r]),
+				}
+			} else {
+				match (assignment, r) {
+					(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
+					(Some([e0, e1]), Some(r)) => {
+						slv.add_clause([!r, !e0, !e1])?;
+						if full_reif {
+							slv.add_clause([r, e0])?;
+							slv.add_clause([r, e1])
+						} else {
+							Ok(())
+						}
+					}
+					(None, None) => Ok(()),
+					(None, Some(r)) => {
+						if full_reif {
+							slv.add_clause([r])
+						} else {
+							Ok(())
+						}
+					}
+				}
+			};
+		}
+	} else if let Some(injective) = injective_ternary(slv, &terms, comparator) {
+		census::record(
+			slv,
+			comparator,
+			reified,
+			&terms,
+			"injective-ternary",
+			Some(injective),
+		);
+	} else if let Some((shape, k)) = bool_shape(comparator, rhs, &terms) {
+		let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
+		let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
+		let amo = slv.encode_amo();
+		let reif = encode::Reified::new(r, full_reif);
+		match shape {
+			BoolShape::AllFalse => {
+				census::record(slv, comparator, reified, &terms, "bool-allfalse", None);
+				if encoding {
+					let lits = bool_lits(&terms);
+					return encode::conjunction(slv, lits.iter().map(|&l| !l), reif);
+				}
+			}
+			BoolShape::AllTrue => {
+				census::record(slv, comparator, reified, &terms, "bool-alltrue", None);
+				if encoding {
+					let lits = bool_lits(&terms);
+					return encode::conjunction(slv, lits.iter().copied(), reif);
+				}
+			}
+			BoolShape::Trivial => {
+				census::record(slv, comparator, reified, &terms, "bool-trivial", None);
+				if encoding {
+					return encode::conjunction(slv, iter::empty(), reif);
+				}
+			}
+			BoolShape::Unsatisfiable => {
+				census::record(slv, comparator, reified, &terms, "bool-unsat", None);
+				if encoding {
+					return encode::disjunction(slv, iter::empty(), reif);
+				}
+			}
+			BoolShape::AllButOne => {
+				census::record(slv, comparator, reified, &terms, "bool-allbutone", None);
+				if one_of && let Some(fwd) = reif.forward() {
+					let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
+					return encode::exactly_one(slv, &lits, amo, fwd);
+				}
+			}
+			BoolShape::ExactlyOne => {
+				census::record(slv, comparator, reified, &terms, "bool-exactly-one", None);
+				if encoding && (terms.len() == 2 || one_of) {
+					let lits = bool_lits(&terms);
+					match (lits.as_slice(), reif.forward()) {
+						(&[a, b], _) => return encode::xor(slv, a, b, reif),
+						(_, Some(fwd)) => return encode::exactly_one(slv, &lits, amo, fwd),
+						(_, None) => {}
+					}
+				}
+			}
+			BoolShape::AtMostOne => {
+				census::record(slv, comparator, reified, &terms, "bool-atmostone", None);
+				if one_of && let Some(fwd) = reif.forward() {
+					let lits = bool_lits(&terms);
+					return encode::at_most_one(slv, &lits, amo, fwd);
+				}
+			}
+			BoolShape::Clause => {
+				census::record(slv, comparator, reified, &terms, "bool-clause", None);
+				if encoding {
+					let lits = bool_lits(&terms);
+					return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
+				}
+			}
+			BoolShape::NotEqK => {
+				census::record(slv, comparator, reified, &terms, "bool-not-exactly-k", None);
+				if encoding {
+					let lits = bool_lits(&terms);
+					match (lits.as_slice(), k) {
+						(&[a, b], 0) => return encode::disjunction(slv, [a, b], reif),
+						(&[a, b], 1) => return encode::xnor(slv, a, b, reif),
+						(&[a, b], 2) => return encode::disjunction(slv, [!a, !b], reif),
+						_ => {}
+					}
+				}
+			}
+			BoolShape::Cardinality => {
+				census::record(slv, comparator, reified, &terms, "bool-cardinality", None);
+				if slv.encode_level() >= EncodeLevel::Cardinality
+					&& let Some(fwd) = reif.forward()
+					&& let Ok(k) = usize::try_from(k)
+				{
+					let lits = bool_lits(&terms);
+					if comparator == LinComparator::Equal {
+						let rest = lits.iter().map(|&l| !l).collect_vec();
+						encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
+					}
+					return encode::at_most_k(slv, &lits, k, fwd);
+				}
+			}
+			BoolShape::PseudoBoolean => {
+				census::record(slv, comparator, reified, &terms, "bool-pseudoboolean", None);
+				if slv.encode_level() >= EncodeLevel::PseudoBoolean
+					&& let Some(fwd) = reif.forward()
+					&& comparator != LinComparator::NotEqual
+				{
+					let (weighted, bound) = bool_weights(&terms, rhs);
+					let pb = slv.encode_pb();
+					if comparator == LinComparator::Equal {
+						let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
+						let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
+						encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
+					}
+					return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
+				}
+			}
+		};
+	} else if let Some((lits, term, count_rhs)) = bool_count_shape(&terms, comparator, rhs) {
+		census::record(slv, comparator, reified, &terms, "bool-count-int", None);
+		// A bound that is a decision rather than a constant is its own
+		// level, because reading a network in both directions is its own
+		// encoding. A fully reified constraint is still left to the
+		// propagators, as it is for every other counting shape.
+		if slv.encode_level() >= EncodeLevel::CardinalityInt
+			&& let Some(fwd) = encode::Reified::new(r, full_reif).forward()
+			&& encode_bool_count(
+				slv,
+				&lits,
+				term,
+				count_rhs,
+				comparator == LinComparator::Equal,
+				fwd,
+			)? {
+			return Ok(());
+		}
+	} else if let [t0, t1] = terms.as_slice()
+		&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
+		&& s0.abs() == 1
+		&& s1.abs() == 1
+		&& s0 != s1
+	{
+		census::record(slv, comparator, reified, &terms, "difference-logic", None);
+	} else {
+		census::record(slv, comparator, reified, &terms, "others", None);
+	}
+
+	let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
+
+	let sched = scheduling;
+	match (comparator, r) {
+		(LinComparator::Equal, None) => {
+			// coeffs * vars >= c <=> -coeffs * vars <= -c
+			post_less_eq(slv, negate_terms(&terms), -rhs, None, sched);
+			// coeffs * vars <= c
+			post_less_eq(slv, terms, rhs, None, sched);
+		}
+		(LinComparator::Equal, Some(r)) => {
+			if full_reif {
+				IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms.clone(), rhs, !r);
+			}
+			post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), sched);
+			post_less_eq(slv, terms, rhs, Some(r), sched);
+		}
+		(LinComparator::LessEq, None) => {
+			post_less_eq(slv, terms, rhs, None, sched);
+		}
+		(LinComparator::LessEq, Some(r)) => {
+			if full_reif {
+				post_less_eq(slv, negate_terms(&terms), -(rhs + 1), Some(!r), sched);
+			}
+			post_less_eq(slv, terms, rhs, Some(r), sched);
+		}
+		(LinComparator::NotEqual, None) => {
+			IntLinearNotEqValue::post(slv, terms, rhs);
+		}
+		(LinComparator::NotEqual, Some(r)) => {
+			if full_reif {
+				post_less_eq(slv, terms.clone(), rhs, Some(!r), sched);
+				post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), sched);
+			}
+			IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
+		}
+	}
+	Ok(())
 }
 
 /// Fold the total offset of a linear constraint's terms into its right-hand
@@ -1440,265 +1717,37 @@ where
 			}
 		};
 
-		// The shape of the constraint, asked for in the order that an encoding
-		// would have to be chosen in, so that each arm is the place its encoding
-		// will hang off. Every constraint takes exactly one arm; the arms that
-		// carry no encoding yet fall through to the propagators below.
-		if let Some(solution) = unique_two_term_solution(slv, &terms, self.comparator, rhs.into()) {
-			// The domains admit at most one solution, so the constraint states a
-			// conjunction of two equality literals rather than a sum, and a handful
-			// of clauses says all of it.
-			census::record(
-				slv,
-				self,
-				&terms,
-				match self.comparator {
-					LinComparator::Equal => "unique-eq",
-					LinComparator::NotEqual => "unique-ne",
-					_ => unreachable!("a unique solution is only sought for `=` and `!=`"),
-				},
-				None,
-			);
-			// The equality literals are only asked for once the level admits
-			// this shape, because asking for one creates it in the solver.
-			if slv.encode_level() >= EncodeLevel::UniqueTwoTerm {
-				let assignment = match solution {
-					UniqueSolution::Assignment(vals) => Some([
-						terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
-						terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
-					]),
-					UniqueSolution::Unsatisfiable => None,
-				};
-				return if self.comparator == LinComparator::Equal {
-					match (assignment, r) {
-						(Some([e0, e1]), None) => {
-							slv.add_clause([e0])?;
-							slv.add_clause([e1])
-						}
-						(Some([e0, e1]), Some(r)) => {
-							slv.add_clause([!r, e0])?;
-							slv.add_clause([!r, e1])?;
-							if full_reif {
-								slv.add_clause([!e0, !e1, r])
-							} else {
-								Ok(())
-							}
-						}
-						(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
-						(None, Some(r)) => slv.add_clause([!r]),
-					}
-				} else {
-					match (assignment, r) {
-						(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
-						(Some([e0, e1]), Some(r)) => {
-							slv.add_clause([!r, !e0, !e1])?;
-							if full_reif {
-								slv.add_clause([r, e0])?;
-								slv.add_clause([r, e1])
-							} else {
-								Ok(())
-							}
-						}
-						(None, None) => Ok(()),
-						(None, Some(r)) => {
-							if full_reif {
-								slv.add_clause([r])
-							} else {
-								Ok(())
-							}
-						}
-					}
-				};
-			}
-		} else if let Some(injective) = injective_ternary(slv, &terms, self.comparator) {
-			census::record(slv, self, &terms, "injective-ternary", Some(injective));
-		} else if let Some((shape, k)) = bool_shape(self.comparator, rhs.into(), &terms) {
-			let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
-			let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
-			let amo = slv.encode_amo();
-			let reif = encode::Reified::new(r, full_reif);
-			match shape {
-				BoolShape::AllFalse => {
-					census::record(slv, self, &terms, "bool-allfalse", None);
-					if encoding {
-						let lits = bool_lits(&terms);
-						return encode::conjunction(slv, lits.iter().map(|&l| !l), reif);
-					}
-				}
-				BoolShape::AllTrue => {
-					census::record(slv, self, &terms, "bool-alltrue", None);
-					if encoding {
-						let lits = bool_lits(&terms);
-						return encode::conjunction(slv, lits.iter().copied(), reif);
-					}
-				}
-				BoolShape::Trivial => {
-					census::record(slv, self, &terms, "bool-trivial", None);
-					if encoding {
-						return encode::conjunction(slv, iter::empty(), reif);
-					}
-				}
-				BoolShape::Unsatisfiable => {
-					census::record(slv, self, &terms, "bool-unsat", None);
-					if encoding {
-						return encode::disjunction(slv, iter::empty(), reif);
-					}
-				}
-				BoolShape::AllButOne => {
-					census::record(slv, self, &terms, "bool-allbutone", None);
-					if one_of && let Some(fwd) = reif.forward() {
-						let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
-						return encode::exactly_one(slv, &lits, amo, fwd);
-					}
-				}
-				BoolShape::ExactlyOne => {
-					census::record(slv, self, &terms, "bool-exactly-one", None);
-					if encoding && (terms.len() == 2 || one_of) {
-						let lits = bool_lits(&terms);
-						match (lits.as_slice(), reif.forward()) {
-							(&[a, b], _) => return encode::xor(slv, a, b, reif),
-							(_, Some(fwd)) => return encode::exactly_one(slv, &lits, amo, fwd),
-							(_, None) => {}
-						}
-					}
-				}
-				BoolShape::AtMostOne => {
-					census::record(slv, self, &terms, "bool-atmostone", None);
-					if one_of && let Some(fwd) = reif.forward() {
-						let lits = bool_lits(&terms);
-						return encode::at_most_one(slv, &lits, amo, fwd);
-					}
-				}
-				BoolShape::Clause => {
-					census::record(slv, self, &terms, "bool-clause", None);
-					if encoding {
-						let lits = bool_lits(&terms);
-						return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
-					}
-				}
-				BoolShape::NotEqK => {
-					census::record(slv, self, &terms, "bool-not-exactly-k", None);
-					if encoding {
-						let lits = bool_lits(&terms);
-						match (lits.as_slice(), k) {
-							(&[a, b], 0) => return encode::disjunction(slv, [a, b], reif),
-							(&[a, b], 1) => return encode::xnor(slv, a, b, reif),
-							(&[a, b], 2) => return encode::disjunction(slv, [!a, !b], reif),
-							_ => {}
-						}
-					}
-				}
-				BoolShape::Cardinality => {
-					census::record(slv, self, &terms, "bool-cardinality", None);
-					if slv.encode_level() >= EncodeLevel::Cardinality
-						&& let Some(fwd) = reif.forward()
-						&& let Ok(k) = usize::try_from(k)
-					{
-						let lits = bool_lits(&terms);
-						if self.comparator == LinComparator::Equal {
-							let rest = lits.iter().map(|&l| !l).collect_vec();
-							encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
-						}
-						return encode::at_most_k(slv, &lits, k, fwd);
-					}
-				}
-				BoolShape::PseudoBoolean => {
-					census::record(slv, self, &terms, "bool-pseudoboolean", None);
-					if slv.encode_level() >= EncodeLevel::PseudoBoolean
-						&& let Some(fwd) = reif.forward()
-						&& self.comparator != LinComparator::NotEqual
-					{
-						let (weighted, bound) = bool_weights(&terms, rhs.into());
-						let pb = slv.encode_pb();
-						if self.comparator == LinComparator::Equal {
-							let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
-							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
-							encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
-						}
-						return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
-					}
-				}
-			};
-		} else if let Some((lits, term, count_rhs)) =
-			bool_count_shape(&terms, self.comparator, rhs.into())
-		{
-			census::record(slv, self, &terms, "bool-count-int", None);
-			// A bound that is a decision rather than a constant is its own
-			// level, because reading a network in both directions is its own
-			// encoding. A fully reified constraint is still left to the
-			// propagators, as it is for every other counting shape.
-			if slv.encode_level() >= EncodeLevel::CardinalityInt
-				&& let Some(fwd) = encode::Reified::new(r, full_reif).forward()
-				&& encode_bool_count(
-					slv,
-					&lits,
-					term,
-					count_rhs,
-					self.comparator == LinComparator::Equal,
-					fwd,
-				)? {
-				return Ok(());
-			}
-		} else if let [t0, t1] = terms.as_slice()
-			&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
-			&& s0.abs() == 1
-			&& s1.abs() == 1
-			&& s0 != s1
-		{
-			census::record(slv, self, &terms, "difference-logic", None);
-		} else {
-			census::record(slv, self, &terms, "others", None);
-		}
-
-		let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
-
-		let sched = self.scheduling;
-		match (self.comparator, r) {
-			(LinComparator::Equal, None) => {
-				// coeffs * vars >= c <=> -coeffs * vars <= -c
-				post_less_eq(slv, negate_terms(&terms), -rhs, None, sched);
-				// coeffs * vars <= c
-				post_less_eq(slv, terms, rhs, None, sched);
-			}
-			(LinComparator::Equal, Some(r)) => {
-				if full_reif {
-					IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(
+		let rhs: DoubleIntVal = rhs.into();
+		let (terms, rhs) = match slv.collect_terms() {
+			CollectTerms::Off => (terms, rhs),
+			CollectTerms::Equal => {
+				let collected = collect::equal(slv, terms, rhs, slv.collect_min());
+				// The definitional counts are lowered first and unconditionally:
+				// they define the sum decisions and always hold, whatever the
+				// residual constraint is conditional on.
+				for definition in &collected.definitions {
+					lower_normalized(
 						slv,
-						terms.clone(),
-						rhs,
-						!r,
-					);
+						definition.terms(),
+						LinComparator::Equal,
+						0,
+						None,
+						false,
+						self.scheduling,
+					)?;
 				}
-				post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), sched);
-				post_less_eq(slv, terms, rhs, Some(r), sched);
+				(collected.terms, collected.rhs)
 			}
-			(LinComparator::LessEq, None) => {
-				post_less_eq(slv, terms, rhs, None, sched);
-			}
-			(LinComparator::LessEq, Some(r)) => {
-				if full_reif {
-					post_less_eq(
-						slv,
-						negate_terms(&terms),
-						-(rhs + 1.into()),
-						Some(!r),
-						sched,
-					);
-				}
-				post_less_eq(slv, terms, rhs, Some(r), sched);
-			}
-			(LinComparator::NotEqual, None) => {
-				IntLinearNotEqValue::post(slv, terms, rhs);
-			}
-			(LinComparator::NotEqual, Some(r)) => {
-				if full_reif {
-					post_less_eq(slv, terms.clone(), rhs, Some(!r), sched);
-					post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), sched);
-				}
-				IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
-			}
-		}
-		Ok(())
+		};
+		lower_normalized(
+			slv,
+			terms,
+			self.comparator,
+			rhs,
+			r,
+			full_reif,
+			self.scheduling,
+		)
 	}
 }
 
@@ -1760,7 +1809,7 @@ mod tests {
 			UniqueSolution, admits_one_solution, bezout, bool_shape, census, count_reading,
 			encode::decision_clauses, gcd, injective_parts, normalize_rhs, unique_assignment,
 		},
-		lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding},
+		lower::{AtMostOneEncoding, CollectTerms, EncodeLevel, Lowerer, PseudoBooleanEncoding},
 		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp, view::View},
 		solver::{self, Decision, Solver, Status, Value, view::integer::IntView},
 		views::LinearBoolView,
@@ -2387,6 +2436,121 @@ mod tests {
     false, true, false, false, false
     true, false, false, false, false"#]],
 		);
+	}
+
+	/// Every small weighted sum that holds a group of like terms, checked with
+	/// the like terms gathered against the same constraint left as it is: once
+	/// with the definitional counts left to their propagators, and once stated
+	/// into the sum decisions by the cardinality networks.
+	///
+	/// The coefficient patterns cover two groups, a group beside a stray term,
+	/// a group of unit terms beside a scaled group, a group beside an integer
+	/// term with and without a scale, and a plain count that the rewrite must
+	/// leave alone; every comparator and every reification is taken over each.
+	#[test]
+	fn test_collect_terms_matches_propagators() {
+		let solutions = |coefs: &[IntVal],
+		                 int: Option<IntVal>,
+		                 cmp: usize,
+		                 rhs: IntVal,
+		                 reif: usize,
+		                 collect: CollectTerms,
+		                 level: EncodeLevel| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(coefs.len());
+			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+			let mut sum = lits[0] * coefs[0] + lits[1] * coefs[1];
+			for (&l, &c) in lits.iter().zip(coefs).skip(2) {
+				sum += l * c;
+			}
+			if let Some(scale) = int {
+				let x = prb.new_int_decision(0..=3);
+				vars.push(ModelView::from(x));
+				sum += x * scale;
+			}
+			let r = (reif > 0).then(|| prb.new_bool_decision());
+			if let Some(r) = r {
+				vars.push(ModelView::from(r));
+			}
+			let lin = prb.linear(sum);
+			let lin = match cmp {
+				0 => lin.le(rhs),
+				1 => lin.eq(rhs),
+				_ => lin.ne(rhs),
+			};
+			let posted = match (reif, r) {
+				(1, Some(r)) => lin.implied_by(r).post(),
+				(_, Some(r)) => lin.reified_by(r).post(),
+				(_, None) => lin.post(),
+			};
+			// A model the builder already refuses has no solutions to compare.
+			if posted.is_err() {
+				return None;
+			}
+			let Ok((mut slv, map)): Result<(Solver, _), _> = prb
+				.lower()
+				.encode(level)
+				.collect_terms(collect)
+				.collect_min(3)
+				.to_solver()
+			else {
+				return None;
+			};
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			Some(solns)
+		};
+		let patterns: [&[IntVal]; 5] = [
+			&[2, 2, 2, 3, 3, 3],
+			&[2, 2, 2, 1],
+			&[1, 1, 1, 2, 2, 2],
+			&[3, 3, 3, 3, 5],
+			&[2, 2, 2, 2],
+		];
+		for coefs in patterns {
+			for int in [None, Some(1), Some(2)] {
+				for cmp in 0..3 {
+					for rhs in [2, 5, 8] {
+						for reif in 0..3 {
+							let plain = solutions(
+								coefs,
+								int,
+								cmp,
+								rhs,
+								reif,
+								CollectTerms::Off,
+								EncodeLevel::None,
+							);
+							for level in [EncodeLevel::None, EncodeLevel::CardinalityInt] {
+								assert_eq!(
+									plain,
+									solutions(
+										coefs,
+										int,
+										cmp,
+										rhs,
+										reif,
+										CollectTerms::Equal,
+										level
+									),
+									"coefs = {coefs:?}, int = {int:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, level = {level:?}"
+								);
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	/// Every count into a decision that fits in a small enumeration, checked
