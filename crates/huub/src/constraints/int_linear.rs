@@ -1720,9 +1720,14 @@ where
 		let rhs: DoubleIntVal = rhs.into();
 		let (terms, rhs) = match slv.collect_terms() {
 			CollectTerms::Off => (terms, rhs),
-			CollectTerms::Equal => {
-				let collected = collect::equal(slv, terms, rhs, slv.collect_min());
-				// The definitional counts are lowered first and unconditionally:
+			rule @ (CollectTerms::EqualBool | CollectTerms::EqualAll) => {
+				let collected = match rule {
+					CollectTerms::EqualBool => {
+						collect::equal_bool(slv, terms, rhs, slv.collect_min())
+					}
+					_ => collect::equal_all(slv, terms, rhs, slv.collect_min()),
+				};
+				// The definitional sums are lowered first and unconditionally:
 				// they define the sum decisions and always hold, whatever the
 				// residual constraint is conditional on.
 				for definition in &collected.definitions {
@@ -2439,18 +2444,23 @@ mod tests {
 	}
 
 	/// Every small weighted sum that holds a group of like terms, checked with
-	/// the like terms gathered against the same constraint left as it is: once
-	/// with the definitional counts left to their propagators, and once stated
-	/// into the sum decisions by the cardinality networks.
+	/// the like terms gathered by each rule against the same constraint left
+	/// as it is: once with the definitional equalities left to their
+	/// propagators, and once with the counts among them stated into the sum
+	/// decisions by the cardinality networks.
 	///
-	/// The coefficient patterns cover two groups, a group beside a stray term,
-	/// a group of unit terms beside a scaled group, a group beside an integer
-	/// term with and without a scale, and a plain count that the rewrite must
-	/// leave alone; every comparator and every reification is taken over each.
+	/// The Boolean coefficient patterns cover two groups, a group beside a
+	/// stray term, a group of unit terms beside a scaled group, a group beside
+	/// an integer term with and without a scale, and a plain count that the
+	/// rewrite must leave alone. The integer patterns cover an integer group
+	/// beside a Boolean one, a Boolean and an integer term sharing a
+	/// coefficient, both signs of one coefficient, an integer group alone, and
+	/// one coefficient over every term, which nothing may gather. Every
+	/// comparator and every reification is taken over each.
 	#[test]
 	fn test_collect_terms_matches_propagators() {
 		let solutions = |coefs: &[IntVal],
-		                 int: Option<IntVal>,
+		                 ints: &[IntVal],
 		                 cmp: usize,
 		                 rhs: IntVal,
 		                 reif: usize,
@@ -2463,8 +2473,8 @@ mod tests {
 			for (&l, &c) in lits.iter().zip(coefs).skip(2) {
 				sum += l * c;
 			}
-			if let Some(scale) = int {
-				let x = prb.new_int_decision(0..=3);
+			for &scale in ints {
+				let x = prb.new_int_decision(0..=2);
 				vars.push(ModelView::from(x));
 				sum += x * scale;
 			}
@@ -2510,40 +2520,44 @@ mod tests {
 			solns.sort();
 			Some(solns)
 		};
-		let patterns: [&[IntVal]; 5] = [
+		let bool_patterns: [&[IntVal]; 5] = [
 			&[2, 2, 2, 3, 3, 3],
 			&[2, 2, 2, 1],
 			&[1, 1, 1, 2, 2, 2],
 			&[3, 3, 3, 3, 5],
 			&[2, 2, 2, 2],
 		];
-		for coefs in patterns {
-			for int in [None, Some(1), Some(2)] {
-				for cmp in 0..3 {
-					for rhs in [2, 5, 8] {
-						for reif in 0..3 {
-							let plain = solutions(
-								coefs,
-								int,
-								cmp,
-								rhs,
-								reif,
-								CollectTerms::Off,
-								EncodeLevel::None,
-							);
+		let int_patterns: [(&[IntVal], &[IntVal]); 5] = [
+			(&[3, 2, 2, 2], &[3, 3]),
+			(&[3, 3, 5], &[3]),
+			(&[2, 5], &[2, -2, 2]),
+			(&[2, 5], &[1, 1, 1]),
+			(&[2, 2], &[2, 2]),
+		];
+		let patterns = bool_patterns
+			.iter()
+			.flat_map(|&coefs| [(coefs, &[][..]), (coefs, &[1][..]), (coefs, &[2][..])])
+			.chain(int_patterns)
+			.collect_vec();
+		for (coefs, ints) in patterns {
+			for cmp in 0..3 {
+				for rhs in [2, 5, 8] {
+					for reif in 0..3 {
+						let plain = solutions(
+							coefs,
+							ints,
+							cmp,
+							rhs,
+							reif,
+							CollectTerms::Off,
+							EncodeLevel::None,
+						);
+						for collect in [CollectTerms::EqualBool, CollectTerms::EqualAll] {
 							for level in [EncodeLevel::None, EncodeLevel::CardinalityInt] {
 								assert_eq!(
 									plain,
-									solutions(
-										coefs,
-										int,
-										cmp,
-										rhs,
-										reif,
-										CollectTerms::Equal,
-										level
-									),
-									"coefs = {coefs:?}, int = {int:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, level = {level:?}"
+									solutions(coefs, ints, cmp, rhs, reif, collect, level),
+									"coefs = {coefs:?}, ints = {ints:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, collect = {collect:?}, level = {level:?}"
 								);
 							}
 						}

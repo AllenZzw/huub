@@ -110,7 +110,8 @@ impl From<CliCollectTerms> for CollectTerms {
 	fn from(value: CliCollectTerms) -> Self {
 		match value {
 			CliCollectTerms::Off => CollectTerms::Off,
-			CliCollectTerms::Equal => CollectTerms::Equal,
+			CliCollectTerms::EqualBool => CollectTerms::EqualBool,
+			CliCollectTerms::EqualAll => CollectTerms::EqualAll,
 		}
 	}
 }

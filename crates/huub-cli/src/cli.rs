@@ -206,9 +206,9 @@ pub struct Cli<'a> {
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
 	pub(crate) count_budget: usize,
-	/// Gather the Boolean terms of a linear constraint that share a
-	/// coefficient into a sum decision, defined by its own counting
-	/// constraint, before the constraint is encoded or given to a propagator.
+	/// Gather the terms of a linear constraint that share a coefficient into a
+	/// sum decision, defined by its own equality, before the constraint is
+	/// encoded or given to a propagator.
 	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::Off, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_terms: CliCollectTerms,
 	/// Least number of terms with one coefficient that `--collect-terms`
@@ -273,9 +273,11 @@ pub(crate) enum CliAtMostOneEncoding {
 pub(crate) enum CliCollectTerms {
 	/// Leave every constraint as it is.
 	Off,
-	/// Gather the Boolean terms that share a coefficient, largest group
-	/// first.
-	Equal,
+	/// Gather the Boolean terms that share a coefficient into a count.
+	EqualBool,
+	/// Gather every term that shares a coefficient, Boolean or integer, into
+	/// a sum.
+	EqualAll,
 }
 
 /// Boolean linear encoding levels exposed through the CLI.

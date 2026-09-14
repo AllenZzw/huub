@@ -1,12 +1,15 @@
-//! The like-term rewrite of a linear constraint: the Boolean terms that share
-//! a coefficient are gathered into one sum decision, defined by its own count.
+//! The like-term rewrite of a linear constraint: the terms that share a
+//! coefficient are gathered into one sum decision, defined by its own equality.
 //!
-//! A group of `m` Boolean terms with coefficient `c` becomes the one term
-//! `c·y` with `y` in `0..=m` and the definitional count `Σ xᵢ = y`, which is
-//! the shape that the cardinality networks state into a decision. The residual
-//! constraint over the sum decisions and the terms left out is shorter, and
-//! where the coefficients differed only between groups it is no longer
-//! pseudo-Boolean. The rewrite is chosen by [`CollectTerms`].
+//! A group of `m` terms with coefficient `c` becomes the one term `c·y` with
+//! `y` ranging over the sums the group can take, and the definitional equality
+//! `Σ xᵢ = y`. Over Boolean terms `y` is in `0..=m` and the equality is a
+//! count, which is the shape that the cardinality networks state into a
+//! decision; over integer terms it is a linear equality for the propagators.
+//! The residual constraint over the sum decisions and the terms left out is
+//! shorter, and where the coefficients differed only between groups it is no
+//! longer pseudo-Boolean. The rule is chosen by [`CollectTerms`]:
+//! [`equal_bool`] gathers Boolean terms alone, [`equal_all`] every term.
 //!
 //! [`CollectTerms`]: crate::lower::CollectTerms
 
@@ -14,6 +17,7 @@ use std::{collections::BTreeMap, num::NonZero};
 
 use crate::{
 	IntVal,
+	actions::IntInspectionActions,
 	constraints::int_linear::DoubleIntVal,
 	lower::LoweringContext,
 	solver::{self, view::integer::IntView},
@@ -22,8 +26,8 @@ use crate::{
 /// A linear constraint after its like terms have been gathered.
 #[derive(Debug)]
 pub(crate) struct Collected {
-	/// The sum decisions and the literals each counts, to be lowered as the
-	/// definitional counts before the residual constraint.
+	/// The sum decisions and the terms each sums, to be lowered as the
+	/// definitional equalities before the residual constraint.
 	pub(crate) definitions: Vec<Definition>,
 	/// The right-hand side of the residual constraint.
 	pub(crate) rhs: DoubleIntVal,
@@ -32,13 +36,120 @@ pub(crate) struct Collected {
 	pub(crate) terms: Vec<solver::View<IntVal>>,
 }
 
-/// A sum decision and the literals it counts.
+/// A sum decision and the terms it sums.
 #[derive(Debug)]
 pub(crate) struct Definition {
-	/// The literals of the group.
-	pub(crate) lits: Vec<solver::View<bool>>,
-	/// The decision that stands for how many of them hold.
+	/// The terms of the group, without their shared coefficient.
+	pub(crate) terms: Vec<solver::View<IntVal>>,
+	/// The decision that stands for their sum.
 	pub(crate) sum: solver::View<IntVal>,
+}
+
+/// A term that a rule may gather: its coefficient and the least and greatest
+/// values of the decision behind it.
+type Entry = (IntVal, IntVal, IntVal);
+
+/// Gather every term of a normalized constraint that shares a coefficient,
+/// Boolean or integer, into sum decisions, one per coefficient whose group has
+/// at least `min` terms and leaves some other term in the constraint.
+///
+/// The terms are those of a normalized constraint: no offsets, and Boolean
+/// terms with a positive scale, which is what [`LinearBoolView::new`] leaves.
+/// A term that does carry an offset is left as it is. Coefficients are
+/// grouped as signed values, so `c` and `-c` are two groups.
+///
+/// [`LinearBoolView::new`]: crate::views::LinearBoolView::new
+pub(crate) fn equal_all(
+	slv: &mut LoweringContext<'_>,
+	terms: Vec<solver::View<IntVal>>,
+	rhs: DoubleIntVal,
+	min: usize,
+) -> Collected {
+	let entries: Vec<Option<Entry>> = terms
+		.iter()
+		.map(|t| match t.0 {
+			IntView::Bool(bv) if bv.offset == 0 => Some((bv.scale.get(), 0, 1)),
+			IntView::Linear(lv) if lv.offset == 0 => {
+				let (min, max) = lv.var.bounds(slv);
+				Some((lv.scale.get(), min, max))
+			}
+			_ => None,
+		})
+		.collect();
+	let gatherable: Vec<Entry> = entries.iter().flatten().copied().collect();
+	let coefficients = equal_all_coefficients(&gatherable, terms.len(), min);
+	if coefficients.is_empty() {
+		return Collected {
+			definitions: Vec::new(),
+			rhs,
+			terms,
+		};
+	}
+
+	let mut groups: BTreeMap<IntVal, (Vec<solver::View<IntVal>>, IntVal, IntVal)> = coefficients
+		.iter()
+		.map(|&c| (c, (Vec::new(), 0, 0)))
+		.collect();
+	let mut residual = Vec::with_capacity(terms.len());
+	for (t, entry) in terms.into_iter().zip(entries) {
+		let Some((coefficient, min, max)) = entry else {
+			residual.push(t);
+			continue;
+		};
+		let Some((group, group_min, group_max)) = groups.get_mut(&coefficient) else {
+			residual.push(t);
+			continue;
+		};
+		group.push(match t.0 {
+			IntView::Bool(bv) => solver::View::<bool>::from(bv.var).into(),
+			IntView::Linear(lv) => lv.var.into(),
+			IntView::Const(_) => unreachable!("a constant is never gathered"),
+		});
+		// The sums were checked to fit an `IntVal` when the coefficient was
+		// chosen.
+		*group_min += min;
+		*group_max += max;
+	}
+	let mut definitions = Vec::with_capacity(groups.len());
+	for (coefficient, (group, group_min, group_max)) in groups {
+		let sum = slv.new_int_decision(group_min..=group_max);
+		residual.push(sum * NonZero::new(coefficient).expect("a coefficient is never zero"));
+		definitions.push(Definition { terms: group, sum });
+	}
+	Collected {
+		definitions,
+		rhs,
+		terms: residual,
+	}
+}
+
+/// The coefficients whose group among the gatherable terms reaches `min`,
+/// ascending, or nothing where gathering would not shorten the constraint.
+///
+/// `entries` are the gatherable terms of a constraint with `n_terms` terms in
+/// all. A group that holds every term of the constraint is not gathered, since
+/// the residual would only rename the sum. A group whose least or greatest sum
+/// does not fit an `IntVal` is not gathered either.
+pub(crate) fn equal_all_coefficients(entries: &[Entry], n_terms: usize, min: usize) -> Vec<IntVal> {
+	let min = min.max(2);
+	let mut by_coefficient: BTreeMap<IntVal, (usize, Option<IntVal>, Option<IntVal>)> =
+		BTreeMap::new();
+	for &(coefficient, term_min, term_max) in entries {
+		let (count, group_min, group_max) =
+			by_coefficient
+				.entry(coefficient)
+				.or_insert((0, Some(0), Some(0)));
+		*count += 1;
+		*group_min = group_min.and_then(|m| m.checked_add(term_min));
+		*group_max = group_max.and_then(|m| m.checked_add(term_max));
+	}
+	by_coefficient
+		.into_iter()
+		.filter(|&(_, (count, group_min, group_max))| {
+			count >= min && count < n_terms && group_min.is_some() && group_max.is_some()
+		})
+		.map(|(coefficient, _)| coefficient)
+		.collect()
 }
 
 /// Gather the Boolean terms of a normalized constraint that share a
@@ -51,7 +162,7 @@ pub(crate) struct Definition {
 /// count it would join is over literals alone.
 ///
 /// [`LinearBoolView::new`]: crate::views::LinearBoolView::new
-pub(crate) fn equal(
+pub(crate) fn equal_bool(
 	slv: &mut LoweringContext<'_>,
 	terms: Vec<solver::View<IntVal>>,
 	rhs: DoubleIntVal,
@@ -77,7 +188,7 @@ pub(crate) fn equal(
 		};
 	}
 
-	let mut groups: BTreeMap<IntVal, Vec<solver::View<bool>>> =
+	let mut groups: BTreeMap<IntVal, Vec<solver::View<IntVal>>> =
 		coefficients.iter().map(|&c| (c, Vec::new())).collect();
 	let mut residual = Vec::with_capacity(terms.len());
 	for t in terms {
@@ -86,7 +197,7 @@ pub(crate) fn equal(
 				groups
 					.get_mut(&bv.scale.get())
 					.expect("the group was created for this coefficient")
-					.push(bv.var.into());
+					.push(solver::View::<bool>::from(bv.var).into());
 			}
 			_ => residual.push(t),
 		}
@@ -96,7 +207,7 @@ pub(crate) fn equal(
 		let bound = IntVal::try_from(lits.len()).expect("a term count fits an `IntVal`");
 		let sum = slv.new_int_decision(0..=bound);
 		residual.push(sum * NonZero::new(coefficient).expect("a coefficient is never zero"));
-		definitions.push(Definition { lits, sum });
+		definitions.push(Definition { terms: lits, sum });
 	}
 	Collected {
 		definitions,
@@ -136,20 +247,61 @@ pub(crate) fn equal_coefficients(scales: &[IntVal], ints: usize, min: usize) -> 
 }
 
 impl Definition {
-	/// The terms of the definitional count `Σ lits − sum = 0`, in the form the
-	/// lowering reads.
+	/// The terms of the definitional equality `Σ terms − sum = 0`, in the form
+	/// the lowering reads.
 	pub(crate) fn terms(&self) -> Vec<solver::View<IntVal>> {
-		self.lits
-			.iter()
-			.map(|&l| l.into())
-			.chain([-self.sum])
-			.collect()
+		self.terms.iter().copied().chain([-self.sum]).collect()
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use crate::constraints::int_linear::collect::equal_coefficients;
+	use crate::{
+		IntVal,
+		constraints::int_linear::collect::{equal_all_coefficients, equal_coefficients},
+	};
+
+	/// Boolean and integer terms count together, coefficients are grouped as
+	/// signed values, and every group that reaches the minimum is gathered,
+	/// ascending.
+	#[test]
+	fn test_equal_all_coefficients_groups_every_kind_of_term_by_signed_coefficient() {
+		let entries = [(2, 0, 1), (-2, 0, 3), (2, 0, 3), (-2, 0, 1), (5, 0, 1)];
+		assert_eq!(equal_all_coefficients(&entries, 5, 2), vec![-2, 2]);
+		assert_eq!(equal_all_coefficients(&entries, 5, 3), Vec::<IntVal>::new());
+		let mixed = [(3, 0, 1), (3, 0, 3), (3, -2, 2), (1, 0, 1)];
+		assert_eq!(equal_all_coefficients(&mixed, 4, 3), vec![3]);
+		// A minimum below two is read as two: one term is no group.
+		assert_eq!(
+			equal_all_coefficients(&[(2, 0, 1), (3, 0, 1), (3, 0, 4)], 3, 1),
+			vec![3]
+		);
+	}
+
+	/// A group that holds every term of the constraint would only rename the
+	/// sum, and a group whose sum does not fit an `IntVal` cannot be a
+	/// decision.
+	#[test]
+	fn test_equal_all_coefficients_refuses_the_whole_constraint_and_overflow() {
+		assert_eq!(
+			equal_all_coefficients(&[(3, 0, 1), (3, 0, 1), (3, 0, 3)], 3, 2),
+			Vec::<IntVal>::new()
+		);
+		// The same group beside a term with an offset, which is not gatherable
+		// but still a term of the constraint, is gathered.
+		assert_eq!(
+			equal_all_coefficients(&[(3, 0, 1), (3, 0, 1), (3, 0, 3)], 4, 2),
+			vec![3]
+		);
+		let wide = [
+			(2, IntVal::MIN / 2, IntVal::MAX / 2),
+			(2, IntVal::MIN / 2, IntVal::MAX / 2),
+			(2, -1, 1),
+			(1, 0, 1),
+		];
+		assert_eq!(equal_all_coefficients(&wide, 4, 2), Vec::<IntVal>::new());
+		assert_eq!(equal_all_coefficients(&[], 2, 2), Vec::<IntVal>::new());
+	}
 
 	/// A cardinality constraint and a count into a decision are counts
 	/// already, and pairwise different coefficients hold no group.

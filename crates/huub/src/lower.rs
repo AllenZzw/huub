@@ -83,19 +83,24 @@ pub enum AtMostOneEncoding {
 /// are gathered into a sum decision before the constraint is lowered.
 ///
 /// A group of `m` terms with coefficient `c` becomes the one term `c·y` with
-/// `y` in `0..=m`, defined by the count `Σ xᵢ = y`, which is a shape the
-/// cardinality networks state into the decision. The residual constraint over
-/// the sum decisions and the terms left out is then shorter and, where the
-/// coefficients differed only by their groups, no longer pseudo-Boolean.
+/// `y` ranging over the sums the group can take, defined by the equality
+/// `Σ xᵢ = y`. Over Boolean terms that equality is a count, which is a shape
+/// the cardinality networks state into the decision. The residual constraint
+/// over the sum decisions and the terms left out is then shorter and, where
+/// the coefficients differed only by their groups, no longer pseudo-Boolean.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CollectTerms {
 	/// Leave every constraint as it is.
 	Off,
-	/// Gather the terms that share a coefficient, largest group first, where
-	/// the group reaches [`collect_min`](Lowerer::collect_min) terms and the
-	/// constraint is not already a count of literals.
-	Equal,
+	/// Gather the Boolean terms that share a coefficient, where the group
+	/// reaches [`collect_min`](Lowerer::collect_min) terms and the constraint
+	/// is not already a count of literals.
+	EqualBool,
+	/// Gather every term that shares a coefficient, Boolean or integer, where
+	/// the group reaches [`collect_min`](Lowerer::collect_min) terms and leaves
+	/// some other term in the constraint.
+	EqualAll,
 }
 
 /// How much of the Boolean linear constraint population is turned into clauses
@@ -174,11 +179,11 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// methods for the lowering process.
 	#[builder(start_fn)]
 	origin: Origin,
-	/// The least number of Boolean terms with one coefficient that
+	/// The least number of terms with one coefficient that
 	/// [`collect_terms`](Lowerer::collect_terms) gathers into a sum decision.
 	#[builder(default = Lowerer::DEFAULT_COLLECT_MIN)]
 	collect_min: usize,
-	/// Whether the Boolean terms of a linear constraint that share a
+	/// Whether, and which of, the terms of a linear constraint that share a
 	/// coefficient are gathered into a sum decision before the constraint is
 	/// lowered.
 	#[builder(default = Lowerer::DEFAULT_COLLECT_TERMS)]
@@ -701,9 +706,10 @@ impl Lowerer {
 	/// explicitly set.
 	///
 	/// Two terms with one coefficient are a pair the residual constraint can
-	/// carry as they are; three are where a sum decision and its count start
-	/// to shorten it.
-	pub const DEFAULT_COLLECT_MIN: usize = 3;
+	/// carry as they are, and three are where a sum decision and its equality
+	/// start to shorten it; four is where the sweep of the like-term rewrite
+	/// was run.
+	pub const DEFAULT_COLLECT_MIN: usize = 4;
 	/// The default value when [`collect_terms`](Lowerer::collect_terms) is not
 	/// explicitly set.
 	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::Off;
