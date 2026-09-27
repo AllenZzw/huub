@@ -1766,8 +1766,8 @@ where
 		};
 
 		let rhs: DoubleIntVal = rhs.into();
-		let (terms, rhs) = match slv.collect_terms() {
-			CollectTerms::Off => (terms, rhs),
+		let (terms, rhs, origin) = match slv.collect_terms() {
+			CollectTerms::Off => (terms, rhs, "model"),
 			rule @ (CollectTerms::EqualBool | CollectTerms::EqualAll) => {
 				let collected = match rule {
 					CollectTerms::EqualBool => {
@@ -1778,29 +1778,39 @@ where
 				// The definitional sums are lowered first and unconditionally:
 				// they define the sum decisions and always hold, whatever the
 				// residual constraint is conditional on.
-				for definition in &collected.definitions {
-					lower_normalized(
-						slv,
-						definition.terms(),
-						LinComparator::Equal,
-						0,
-						None,
-						false,
-						self.scheduling,
-					)?;
-				}
-				(collected.terms, collected.rhs)
+				census::with_origin("definition", || {
+					for definition in &collected.definitions {
+						lower_normalized(
+							slv,
+							definition.terms(),
+							LinComparator::Equal,
+							0,
+							None,
+							false,
+							self.scheduling,
+						)?;
+					}
+					Ok::<_, LoweringError>(())
+				})?;
+				let origin = if collected.definitions.is_empty() {
+					"model"
+				} else {
+					"residual"
+				};
+				(collected.terms, collected.rhs, origin)
 			}
 		};
-		lower_normalized(
-			slv,
-			terms,
-			self.comparator,
-			rhs,
-			r,
-			full_reif,
-			self.scheduling,
-		)
+		census::with_origin(origin, || {
+			lower_normalized(
+				slv,
+				terms,
+				self.comparator,
+				rhs,
+				r,
+				full_reif,
+				self.scheduling,
+			)
+		})
 	}
 }
 

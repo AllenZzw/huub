@@ -23,6 +23,7 @@
 //! [`Lowerer`](crate::lower::Lowerer).
 
 use std::{
+	cell::Cell,
 	cmp::Reverse,
 	collections::BTreeMap,
 	env,
@@ -54,7 +55,7 @@ static CENSUS: LazyLock<Option<Mutex<Writer>>> = LazyLock::new(|| {
 	let mut out = BufWriter::new(file);
 	writeln!(
 		out,
-		"arm,reif,cmp,n,types,max_domain,coef_min,coef_max,\
+		"arm,origin,reif,cmp,n,types,max_domain,coef_min,coef_max,\
 		 n_bool,bool_min,bool_max,int_scale,int_domain,\
 		 coef_distinct,group_equal,group_hash,group_div_d,group_div,group_div_quot,\
 		 inj_d,inj_span_y,inj_dom_xy,inj_dom_x"
@@ -368,9 +369,10 @@ fn groups<D: Hash>(bools: &[(D, IntVal)]) -> Groups {
 /// if the census is enabled.
 ///
 /// `reified` is [`None`] for a plain constraint, `Some(false)` for a
-/// half-reified one, and `Some(true)` for a fully reified one. The injective
-/// description belongs to the `injective-ternary` arm alone; every other arm
-/// passes [`None`] and reports zeros in those columns.
+/// half-reified one, and `Some(true)` for a fully reified one. The origin
+/// column is the one [`with_origin`] has set for the current lowering. The
+/// injective description belongs to the `injective-ternary` arm alone; every
+/// other arm passes [`None`] and reports zeros in those columns.
 ///
 /// Instrumentation; delete with this module.
 pub(crate) fn record(
@@ -384,6 +386,7 @@ pub(crate) fn record(
 	let Some(census) = CENSUS.as_ref() else {
 		return;
 	};
+	let origin = ORIGIN.with(Cell::get);
 	let row = describe(slv, comparator, reified, terms);
 	let inj = injective.unwrap_or(Injective {
 		d: 0,
@@ -395,7 +398,7 @@ pub(crate) fn record(
 	let Writer { out, path, rows } = &mut *census;
 	writeln!(
 		out,
-		"{arm},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+		"{arm},{origin},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
 		row.reif,
 		row.cmp,
 		row.n,
@@ -425,6 +428,27 @@ pub(crate) fn record(
 		out.flush()
 			.unwrap_or_else(|e| panic!("unable to write the census file `{path}`: {e}"));
 	}
+}
+
+/// Run `f` with the census recording every row under the given origin, and
+/// restore the origin that was set before.
+///
+/// Instrumentation; delete with this module.
+pub(crate) fn with_origin<T>(origin: &'static str, f: impl FnOnce() -> T) -> T {
+	let previous = ORIGIN.with(|o| o.replace(origin));
+	let result = f();
+	ORIGIN.with(|o| o.set(previous));
+	result
+}
+
+thread_local! {
+	/// The origin of the rows recorded by the current lowering: `model` for a
+	/// constraint as the model states it, `definition` for the sum a like-term
+	/// group is gathered into, and `residual` for a model constraint with such
+	/// sums in place of its groups.
+	///
+	/// Instrumentation; delete with this module.
+	static ORIGIN: Cell<&'static str> = const { Cell::new("model") };
 }
 
 #[cfg(test)]
