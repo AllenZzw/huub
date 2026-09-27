@@ -712,7 +712,12 @@ impl Lowerer {
 	pub const DEFAULT_COLLECT_MIN: usize = 4;
 	/// The default value when [`collect_terms`](Lowerer::collect_terms) is not
 	/// explicitly set.
-	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::Off;
+	///
+	/// Gathering every group of like terms, Boolean or integer, is the rule
+	/// the sweep of the like-term rewrite selected: shorter residual
+	/// constraints and one propagator per group rather than one long weighted
+	/// sum.
+	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::EqualAll;
 	/// The default value when [`conditioning`](Lowerer::conditioning) is not
 	/// explicitly set.
 	pub const DEFAULT_CONDITIONING: bool = false;

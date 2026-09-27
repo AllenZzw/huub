@@ -209,7 +209,7 @@ pub struct Cli<'a> {
 	/// Gather the terms of a linear constraint that share a coefficient into a
 	/// sum decision, defined by its own equality, before the constraint is
 	/// encoded or given to a propagator.
-	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::Off, help_heading = CLI_SECTION_INIT)]
+	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::EqualAll, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_terms: CliCollectTerms,
 	/// Least number of terms with one coefficient that `--collect-terms`
 	/// gathers into a sum decision.
