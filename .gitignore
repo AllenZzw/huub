@@ -14,3 +14,7 @@ target/
 !/share/minizinc
 /share/minizinc/*
 !/share/minizinc/huub
+
+results/
+progress/
+tests/
