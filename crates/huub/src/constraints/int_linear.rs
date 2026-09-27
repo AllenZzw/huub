@@ -130,8 +130,9 @@ pub struct IntLinear<OF: OverflowMode> {
 	/// Boolean decision variable that (half-)reifies the constraint, if any.
 	pub(crate) reif: Option<Reification>,
 	/// Strategy used to decide when the bounds consistent propagators for this
-	/// constraint are scheduled.
-	pub(crate) scheduling: LinearScheduling,
+	/// constraint are scheduled, or [`None`] to take the one lowering is
+	/// configured with.
+	pub(crate) scheduling: Option<LinearScheduling>,
 }
 
 /// Possible operators that can be used for in a linear constraint.
@@ -1249,7 +1250,7 @@ where
 			comparator: LinComparator::Equal,
 			rhs: 0,
 			reif: None,
-			scheduling: LinearScheduling::default(),
+			scheduling: None,
 		};
 		<_ as Constraint<E>>::to_solver(&lin, actions)
 	}
@@ -1766,6 +1767,7 @@ where
 		};
 
 		let rhs: DoubleIntVal = rhs.into();
+		let scheduling = self.scheduling.unwrap_or(slv.linear_scheduling());
 		let (terms, rhs, origin) = match slv.collect_terms() {
 			CollectTerms::Off => (terms, rhs, "model"),
 			rule @ (CollectTerms::EqualBool | CollectTerms::EqualAll) => {
@@ -1787,7 +1789,7 @@ where
 							0,
 							None,
 							false,
-							self.scheduling,
+							scheduling,
 						)?;
 					}
 					Ok::<_, LoweringError>(())
@@ -1801,15 +1803,7 @@ where
 			}
 		};
 		census::with_origin(origin, || {
-			lower_normalized(
-				slv,
-				terms,
-				self.comparator,
-				rhs,
-				r,
-				full_reif,
-				self.scheduling,
-			)
+			lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, scheduling)
 		})
 	}
 }
@@ -1899,6 +1893,48 @@ mod tests {
 			0,
 			Decision(RawLit::from_raw(NonZeroI32::new(index).unwrap())),
 		)))
+	}
+
+	/// The scheduling that lowering is configured with is taken by every
+	/// constraint that does not choose one itself, and a constraint's own
+	/// choice wins over it.
+	#[test]
+	#[traced_test]
+	fn test_linear_scheduling_option() {
+		for (option, own, expected) in [
+			(LinearScheduling::Eager, None, "Bounds"),
+			(LinearScheduling::Slack, None, "Slack"),
+			(LinearScheduling::SlackEntailment, None, "Slack"),
+			(LinearScheduling::Slack, Some(LinearScheduling::Eager), "Bounds"),
+			(LinearScheduling::Eager, Some(LinearScheduling::Slack), "Slack"),
+		] {
+			let mut prb = Model::default();
+			let x = prb.new_int_decision(0..=5);
+			let y = prb.new_int_decision(0..=5);
+			prb.linear(x + y)
+				.le(5)
+				.maybe_scheduling(own)
+				.post()
+				.unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.linear_scheduling(option)
+				.to_solver()
+				.unwrap();
+			let propagators = slv
+				.engine
+				.borrow()
+				.propagators
+				.iter()
+				.map(|p| format!("{p:?}"))
+				.collect_vec();
+			assert_eq!(propagators.len(), 1, "{option:?} {own:?}");
+			assert!(
+				propagators[0].contains(expected),
+				"{option:?} {own:?}: {}",
+				propagators[0]
+			);
+		}
 	}
 
 	/// The scheduling strategy must not change what the propagator infers, only

@@ -223,6 +223,12 @@ pub struct Cli<'a> {
 	/// its terms when the packed term has at most 4,096 values.
 	#[arg(long, value_enum, value_name = "consistency", default_value_t = CliInjectivePropagation::Bounds, help_heading = CLI_SECTION_INIT)]
 	pub(crate) injective: CliInjectivePropagation,
+	/// When the bounds propagator of a linear constraint is scheduled: on
+	/// every change of a minimum, only when the slack has become small enough
+	/// for a term to be pruned, or additionally never again once the
+	/// constraint is entailed.
+	#[arg(long, value_enum, value_name = "strategy", default_value_t = CliLinearScheduling::Eager, help_heading = CLI_SECTION_INIT)]
+	pub(crate) linear_scheduling: CliLinearScheduling,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -332,6 +338,18 @@ pub(crate) enum CliInjectivePropagation {
 	Clauses,
 }
 
+/// Scheduling of the linear bounds propagators exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliLinearScheduling {
+	/// Run the propagator whenever the minimum of one of its terms changes.
+	Eager,
+	/// Run the propagator only when the slack has become small enough for one
+	/// of its terms to be pruned.
+	Slack,
+	/// As `slack`, and never again once the constraint is entailed.
+	SlackEntailment,
+}
+
 /// Pseudo-Boolean encodings exposed through the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CliPseudoBooleanEncoding {
@@ -439,6 +457,7 @@ impl<'a> Cli<'a> {
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
 			injective: self.injective,
+			linear_scheduling: self.linear_scheduling,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -499,6 +518,7 @@ impl Debug for Cli<'_> {
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)
 			.field("injective", &self.injective)
+			.field("linear_scheduling", &self.linear_scheduling)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)

@@ -34,7 +34,7 @@ use crate::{
 		BoxedConstraint, BoxedPropagator, Constraint, NO_REASON, Nogood,
 		int_array_minimum::IntArrayMinimumBounds,
 		int_div::IntDivBounds,
-		int_linear::{IntEq, IntLinear, LinComparator},
+		int_linear::{IntEq, IntLinear, LinComparator, LinearScheduling},
 		int_mul::IntMulBounds,
 		int_pow::IntPowBounds,
 	},
@@ -247,6 +247,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// order encoding is created lazily.
 	#[builder(default = Lowerer::DEFAULT_INT_EAGER_LIMIT)]
 	int_eager_limit: usize,
+	/// When the bounds propagator of a linear constraint is scheduled, for the
+	/// constraints that do not choose for themselves.
+	#[builder(default = Lowerer::DEFAULT_LINEAR_SCHEDULING)]
+	linear_scheduling: LinearScheduling,
 	/// The number of preprocessing rounds in the SAT solver
 	#[builder(default = Lowerer::DEFAULT_PREPROCESSING)]
 	preprocessing: usize,
@@ -449,6 +453,9 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode_pb: PseudoBooleanEncoding,
 	/// How an injective ternary linear equality is propagated.
 	pub(crate) injective: InjectivePropagation,
+	/// When the bounds propagator of a linear constraint is scheduled, for the
+	/// constraints that do not choose for themselves.
+	pub(crate) linear_scheduling: LinearScheduling,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -805,6 +812,14 @@ impl Lowerer {
 	/// The default value when [`int_eager_limit`](Lowerer::int_eager_limit) is
 	/// not explicitly set.
 	pub const DEFAULT_INT_EAGER_LIMIT: usize = 255;
+	/// The default value when
+	/// [`linear_scheduling`](Lowerer::linear_scheduling) is not explicitly
+	/// set.
+	///
+	/// Eager scheduling runs the propagator on every change of a minimum; the
+	/// slack-based strategies filter those runs and are opt-in until the
+	/// sweep that compares them is read.
+	pub const DEFAULT_LINEAR_SCHEDULING: LinearScheduling = LinearScheduling::Eager;
 	/// The default value when [`preprocessing`](Lowerer::preprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_PREPROCESSING: usize = 0;
@@ -920,6 +935,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			injective: complete.injective,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
+			linear_scheduling: complete.linear_scheduling,
 			preprocessing: complete.preprocessing,
 			preprocessing_light: complete.preprocessing_light,
 			probing: complete.probing,
@@ -992,6 +1008,7 @@ impl LowererComplete<&mut Model> {
 			injective,
 			inprocessing,
 			int_eager_limit,
+			linear_scheduling,
 			preprocessing,
 			preprocessing_light,
 			probing,
@@ -1085,6 +1102,7 @@ impl LowererComplete<&mut Model> {
 				encode_amo,
 				encode_pb,
 				injective,
+				linear_scheduling,
 			},
 		);
 		let lowered = model
@@ -1199,6 +1217,12 @@ impl<'a> LoweringContext<'a> {
 	/// How an injective ternary linear equality is propagated.
 	pub(crate) fn injective(&self) -> InjectivePropagation {
 		self.options.injective
+	}
+
+	/// When the bounds propagator of a linear constraint is scheduled, for the
+	/// constraints that do not choose for themselves.
+	pub(crate) fn linear_scheduling(&self) -> LinearScheduling {
+		self.options.linear_scheduling
 	}
 
 	/// Read a trailed value from the [`Model`] trail.

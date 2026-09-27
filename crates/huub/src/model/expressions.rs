@@ -312,7 +312,7 @@ impl Model {
 		#[builder(setters(name = comparator_internal, vis = ""))] comparator: Comparator,
 		#[builder(setters(name = rhs_internal, vis = ""))] rhs: IntLinearExp,
 		#[builder(setters(name = reif_internal, vis = ""))] reif: Option<Reification>,
-		#[builder(default)] scheduling: LinearScheduling,
+		scheduling: Option<LinearScheduling>,
 	) -> Result<(), Nogood<View<bool>>> {
 		// Subtract the RHS from the LHS to get a linear expression with a
 		// constant 0 on the RHS

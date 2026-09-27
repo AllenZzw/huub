@@ -37,6 +37,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
+	constraints::int_linear::LinearScheduling,
 	lower::{
 		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringError,
 		PseudoBooleanEncoding, ReduceType,
@@ -58,7 +59,8 @@ pub use crate::cli::Cli;
 use crate::{
 	cli::{
 		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliInjectivePropagation,
-		CliPseudoBooleanEncoding, CliReduceType, CliSearchStrategy, CliSearchTrigger,
+		CliLinearScheduling, CliPseudoBooleanEncoding, CliReduceType, CliSearchStrategy,
+		CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -156,6 +158,7 @@ impl<'a> Cli<'a> {
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
 			.injective(self.injective.into())
+			.linear_scheduling(self.linear_scheduling.into())
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -483,6 +486,16 @@ impl From<CliInjectivePropagation> for InjectivePropagation {
 	}
 }
 
+impl From<CliLinearScheduling> for LinearScheduling {
+	fn from(value: CliLinearScheduling) -> Self {
+		match value {
+			CliLinearScheduling::Eager => LinearScheduling::Eager,
+			CliLinearScheduling::Slack => LinearScheduling::Slack,
+			CliLinearScheduling::SlackEntailment => LinearScheduling::SlackEntailment,
+		}
+	}
+}
+
 impl From<CliPseudoBooleanEncoding> for PseudoBooleanEncoding {
 	fn from(value: CliPseudoBooleanEncoding) -> Self {
 		match value {
@@ -555,9 +568,12 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{
-		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
-		PseudoBooleanEncoding, ReduceType,
+	use huub::{
+		constraints::int_linear::LinearScheduling,
+		lower::{
+			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
+			PseudoBooleanEncoding, ReduceType,
+		},
 	};
 
 	use crate::cli::{Cli, CliReduceType};
@@ -594,6 +610,10 @@ mod tests {
 		assert_eq!(
 			InjectivePropagation::from(cli.injective),
 			Lowerer::DEFAULT_INJECTIVE
+		);
+		assert_eq!(
+			LinearScheduling::from(cli.linear_scheduling),
+			Lowerer::DEFAULT_LINEAR_SCHEDULING
 		);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);
