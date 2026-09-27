@@ -8,12 +8,17 @@
 //! the `encode` submodule. The propagators it can lower to each live in a
 //! private submodule and are re-exported here: [`IntLinearLessEqBounds`]
 //! (bounds consistency for `≤`), [`IntLinearLessEqSlack`] (the same inference,
-//! scheduled by the slack of the constraint), and [`IntLinearNotEqValue`]
-//! (value consistency for `≠`), together with their reified variants.
+//! scheduled by the slack of the constraint), [`IntLinearNotEqValue`] (value
+//! consistency for `≠`), together with their reified variants, and, for the
+//! three-term equality that packs two decisions into one,
+//! [`IntLinearInjectiveBounds`] (its bounds in one constant-time propagator)
+//! and [`IntLinearInjectiveDomain`] (domain consistency), beside a clause
+//! encoding of it in the `injective` submodule.
 
 pub(crate) mod census;
 mod collect;
 pub(crate) mod encode;
+mod injective;
 mod le_bounds;
 mod le_slack;
 mod ne_value;
@@ -24,6 +29,7 @@ use itertools::{Either, Itertools};
 use pindakaas::propositional_logic::Formula;
 
 pub use crate::constraints::int_linear::{
+	injective::{IntLinearInjectiveBounds, IntLinearInjectiveDomain},
 	le_bounds::{IntLinearLessEqBounds, IntLinearLessEqBoundsImpl, IntLinearLessEqImpBounds},
 	le_slack::{IntLinearLessEqImpSlack, IntLinearLessEqSlack, IntLinearLessEqSlackImpl},
 	ne_value::{IntLinearNotEqImpValue, IntLinearNotEqValue, IntLinearNotEqValueImpl},
@@ -42,7 +48,7 @@ use crate::{
 		NO_REASON, Propagator, SimplificationStatus, reason_ty,
 	},
 	helpers::overflow::{OverflowMode, OverflowPossible},
-	lower::{CollectTerms, EncodeLevel, LoweringContext, LoweringError},
+	lower::{CollectTerms, EncodeLevel, InjectivePropagation, LoweringContext, LoweringError},
 	model::{self, expressions::proposition::PropositionConstraint},
 	solver::{
 		self, Decision, IntLitMeaning, Polarity, queue::PriorityLevel, view::integer::IntView,
@@ -86,6 +92,18 @@ enum BoolShape {
 /// A type with twice the bit width of [`IntVal`], allowing for large
 /// intermediate value computation.
 type DoubleIntVal = i128;
+
+/// Which term of an injective ternary equality plays which part, as indices
+/// into the terms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct InjectiveRoles {
+	/// The term under the widest coefficient.
+	pub(crate) x: usize,
+	/// The term with a unit coefficient that the other two pack into.
+	pub(crate) xy: usize,
+	/// The term whose scaled values span fewer than the widest coefficient.
+	pub(crate) y: usize,
+}
 
 /// Representation of an integer equality constraint that cannot be unified.
 ///
@@ -636,8 +654,8 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 	a
 }
 
-/// The injective ternary shape among three terms, judged from their parts, or
-/// [`None`] when they do not take it.
+/// The injective ternary shape among three terms, judged from their parts,
+/// with the part each term plays, or [`None`] when they do not take it.
 ///
 /// The shape is `xy = d·x + s·y` where the values `s·y` takes span fewer than
 /// `d`: `x` carries the widest coefficient, `xy` a unit one, and `y` whatever
@@ -647,23 +665,26 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// values as its scale. Signs do not matter, since negating a term keeps the
 /// sum injective, and neither does the right-hand side, which is an offset on
 /// `xy`.
-fn injective_parts(parts: [TermPart; 3], comparator: LinComparator) -> Option<census::Injective> {
+fn injective_parts(
+	parts: [TermPart; 3],
+	comparator: LinComparator,
+) -> Option<(census::Injective, InjectiveRoles)> {
 	if comparator != LinComparator::Equal {
 		return None;
 	}
-	let mut parts = parts;
-	parts.sort_by_key(|p| Reverse(p.scale.unsigned_abs()));
-	let [x, a, b] = parts;
+	let mut parts = [(0, parts[0]), (1, parts[1]), (2, parts[2])];
+	parts.sort_by_key(|(_, p)| Reverse(p.scale.unsigned_abs()));
+	let [(ix, x), (ia, a), (ib, b)] = parts;
 	let d = IntVal::try_from(x.scale.unsigned_abs()).ok()?;
 	if d == 1 {
 		return None;
 	}
 	let unit = |p: &TermPart| p.scale.unsigned_abs() == 1;
-	let (y, xy) = match (unit(&a), unit(&b)) {
-		(true, true) if a.span() <= b.span() => (a, b),
-		(true, true) => (b, a),
-		(true, false) => (b, a),
-		(false, true) => (a, b),
+	let ((iy, y), (ixy, xy)) = match (unit(&a), unit(&b)) {
+		(true, true) if a.span() <= b.span() => ((ia, a), (ib, b)),
+		(true, true) => ((ib, b), (ia, a)),
+		(true, false) => ((ib, b), (ia, a)),
+		(false, true) => ((ia, a), (ib, b)),
 		(false, false) => return None,
 	};
 	let span_y = IntVal::try_from(y.scale.unsigned_abs())
@@ -672,26 +693,33 @@ fn injective_parts(parts: [TermPart; 3], comparator: LinComparator) -> Option<ce
 	if span_y >= d {
 		return None;
 	}
-	Some(census::Injective {
-		d,
-		dom_x: x.span().saturating_add(1),
-		dom_xy: xy.span().saturating_add(1),
-		span_y,
-	})
+	Some((
+		census::Injective {
+			d,
+			dom_x: x.span().saturating_add(1),
+			dom_xy: xy.span().saturating_add(1),
+			span_y,
+		},
+		InjectiveRoles {
+			x: ix,
+			xy: ixy,
+			y: iy,
+		},
+	))
 }
 
 /// The injective ternary shape `xy = d·x + y` among the given terms, which is
-/// what the flattening of a multi-dimensional array lookup produces, or
-/// [`None`] when the terms do not take it.
+/// what the flattening of a multi-dimensional array lookup produces, with the
+/// part each term plays, or [`None`] when the terms do not take it.
 ///
-/// Census only: the shape is described and then left to the propagators like
-/// any other three-term constraint. See [`census::Injective`] for what a
-/// propagator that knew the shape could infer.
+/// The shape is recorded in the census and, when the lowering asks for it,
+/// posted as [`IntLinearInjectiveDomain`]; otherwise it is left to the
+/// propagators like any other three-term constraint.
 fn injective_ternary(
 	slv: &LoweringContext<'_>,
 	terms: &[solver::View<IntVal>],
 	comparator: LinComparator,
-) -> Option<census::Injective> {
+) -> Option<(census::Injective, InjectiveRoles)> {
 	let [t0, t1, t2] = terms else {
 		return None;
 	};
@@ -794,7 +822,7 @@ fn lower_normalized(
 				}
 			};
 		}
-	} else if let Some(injective) = injective_ternary(slv, &terms, comparator) {
+	} else if let Some((injective, roles)) = injective_ternary(slv, &terms, comparator) {
 		census::record(
 			slv,
 			comparator,
@@ -803,6 +831,26 @@ fn lower_normalized(
 			"injective-ternary",
 			Some(injective),
 		);
+		// The treatment asked for takes the row when it is not reified; a row
+		// it refuses falls through to the bounds propagators like every other
+		// one.
+		if r.is_none() {
+			let taken = match slv.injective() {
+				InjectivePropagation::Bounds => false,
+				InjectivePropagation::TernaryBounds => {
+					IntLinearInjectiveBounds::post_terms(slv, &terms, roles, rhs)
+				}
+				InjectivePropagation::Domain => {
+					IntLinearInjectiveDomain::post_terms(slv, &terms, roles, rhs)
+				}
+				InjectivePropagation::Clauses => {
+					injective::encode_injective(slv, &terms, roles, rhs)?
+				}
+			};
+			if taken {
+				return Ok(());
+			}
+		}
 	} else if let Some((shape, k)) = bool_shape(comparator, rhs, &terms) {
 		let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
 		let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
@@ -1808,13 +1856,17 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
-		IntVal,
+		IntSet, IntVal,
 		constraints::int_linear::{
-			BoolShape, DoubleIntVal, LinComparator, LinearScheduling, NormalizedRhs, TermPart,
-			UniqueSolution, admits_one_solution, bezout, bool_shape, census, count_reading,
-			encode::decision_clauses, gcd, injective_parts, normalize_rhs, unique_assignment,
+			BoolShape, DoubleIntVal, InjectiveRoles, LinComparator,
+			LinearScheduling, NormalizedRhs, TermPart, UniqueSolution, admits_one_solution,
+			bezout, bool_shape, census, count_reading, encode::decision_clauses, gcd,
+			injective_parts, normalize_rhs, unique_assignment,
 		},
-		lower::{AtMostOneEncoding, CollectTerms, EncodeLevel, Lowerer, PseudoBooleanEncoding},
+		lower::{
+			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
+			PseudoBooleanEncoding,
+		},
 		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp, view::View},
 		solver::{self, Decision, Solver, Status, Value, view::integer::IntView},
 		views::LinearBoolView,
@@ -2445,6 +2497,112 @@ mod tests {
 
 	/// Every small weighted sum that holds a group of like terms, checked with
 	/// the like terms gathered by each rule against the same constraint left
+	/// The injective ternary rows a model produces reach the domain consistent
+	/// propagator through the lowering option, and agree with the bounds
+	/// propagators on every solution: the plain lookup, a scaled `y` with
+	/// offsets and a negative packed term, and the same rows reified, which
+	/// stay on the bounds propagators.
+	#[test]
+	fn test_injective_lowering_matches_bounds() {
+		let solutions = |scale_x: IntVal,
+		                 scale_y: IntVal,
+		                 scale_xy: IntVal,
+		                 rhs: IntVal,
+		                 reified: bool,
+		                 injective: InjectivePropagation| {
+			let mut prb = Model::default();
+			let x = prb.new_int_decision(IntSet::from_iter([0..=1, 3..=4]));
+			let y = prb.new_int_decision(IntSet::from_iter([0..=0, 2..=2]));
+			let xy = prb.new_int_decision(IntSet::from_iter([-40..=-30, -12..=3, 5..=6, 11..=24]));
+			let mut vars = vec![ModelView::from(x), ModelView::from(y), ModelView::from(xy)];
+			let r = reified.then(|| prb.new_bool_decision());
+			let lin = prb
+				.linear(x * scale_x + y * scale_y + xy * scale_xy)
+				.eq(rhs);
+			if let Some(r) = r {
+				vars.push(ModelView::from(r));
+				lin.implied_by(r).post().unwrap();
+			} else {
+				lin.post().unwrap();
+			}
+			let (mut slv, map): (Solver, _) = prb.lower().injective(injective).to_solver().unwrap();
+			// The unreified row is one specialised propagator, no propagator
+			// under the clause encoding, or two bounds propagators; the
+			// reified row stays on the bounds propagators.
+			let propagators = slv.engine.borrow().propagators.len();
+			match (injective, reified) {
+				(InjectivePropagation::TernaryBounds | InjectivePropagation::Domain, false) => {
+					assert_eq!(propagators, 1);
+				}
+				(InjectivePropagation::Clauses, false) => assert_eq!(propagators, 0),
+				_ => assert_eq!(propagators, 2),
+			}
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			solns
+		};
+		for (scale_x, scale_y, scale_xy, rhs) in [(5, 1, -1, 0), (-5, 2, 1, 3), (5, -1, -1, -7)] {
+			for reified in [false, true] {
+				let bounds = solutions(
+					scale_x,
+					scale_y,
+					scale_xy,
+					rhs,
+					reified,
+					InjectivePropagation::Bounds,
+				);
+				assert!(!bounds.is_empty());
+				for injective in [
+					InjectivePropagation::TernaryBounds,
+					InjectivePropagation::Domain,
+					InjectivePropagation::Clauses,
+				] {
+					let other = solutions(scale_x, scale_y, scale_xy, rhs, reified, injective);
+					assert_eq!(
+						bounds, other,
+						"scale_x = {scale_x}, scale_y = {scale_y}, scale_xy = {scale_xy}, rhs = {rhs}, reified = {reified}, {injective:?}"
+					);
+				}
+			}
+		}
+	}
+
+	/// A row whose packed term is wider than the encoding limit stays on the
+	/// two bounds propagators under the clause encoding and the domain
+	/// propagator, and goes to the one specialised bounds propagator.
+	#[test]
+	#[traced_test]
+	fn test_injective_lowering_cap() {
+		for (injective, propagators) in [
+			(InjectivePropagation::Bounds, 2),
+			(InjectivePropagation::TernaryBounds, 1),
+			(InjectivePropagation::Domain, 2),
+			(InjectivePropagation::Clauses, 2),
+		] {
+			let mut prb = Model::default();
+			let x = prb.new_int_decision(0..=499);
+			let y = prb.new_int_decision(0..=9);
+			let xy = prb.new_int_decision(0..=4999);
+			prb.linear(x * 10 + y - xy).eq(0).post().unwrap();
+			let (slv, _): (Solver, _) = prb.lower().injective(injective).to_solver().unwrap();
+			assert_eq!(
+				slv.engine.borrow().propagators.len(),
+				propagators,
+				"{injective:?}"
+			);
+		}
+	}
+
 	/// as it is: once with the definitional equalities left to their
 	/// propagators, and once with the counts among them stated into the sum
 	/// decisions by the cardinality networks.
@@ -4238,9 +4396,13 @@ mod tests {
 		};
 		// A lookup into a `96 × 20` array flattens to `xy = 20·x + y`, which
 		// normalisation states as `xy - 20·x - y = 0`.
+		let shape =
+			|parts: [TermPart; 3]| injective_parts(parts, LinComparator::Equal).map(|(i, _)| i);
+		let roles =
+			|parts: [TermPart; 3]| injective_parts(parts, LinComparator::Equal).map(|(_, r)| r);
 		let lookup = [part(1, 0, 1919), part(-20, 0, 95), part(-1, 0, 19)];
 		assert_eq!(
-			injective_parts(lookup, LinComparator::Equal),
+			shape(lookup),
 			Some(census::Injective {
 				d: 20,
 				dom_x: 96,
@@ -4250,38 +4412,31 @@ mod tests {
 		);
 		// The terms may come in any order and with any signs.
 		let shuffled = [part(20, 0, 95), part(1, 0, 19), part(-1, 0, 1919)];
-		assert_eq!(
-			injective_parts(shuffled, LinComparator::Equal),
-			injective_parts(lookup, LinComparator::Equal)
-		);
+		assert_eq!(roles(lookup), Some(InjectiveRoles { x: 1, xy: 0, y: 2 }));
+		assert_eq!(shape(shuffled), shape(lookup));
+		assert_eq!(roles(shuffled), Some(InjectiveRoles { x: 0, xy: 2, y: 1 }));
 		// A `y` spanning as many values as `d` reaches the next row, so the
 		// sum is no longer injective.
 		let wide = [part(1, 0, 1919), part(-20, 0, 95), part(-1, 0, 20)];
-		assert_eq!(injective_parts(wide, LinComparator::Equal), None);
+		assert_eq!(shape(wide), None);
 		// Where both unit terms are narrow the narrower one is `y`.
 		let narrow = [part(1, 0, 5), part(-10, 0, 1), part(-1, 0, 3)];
-		assert_eq!(
-			injective_parts(narrow, LinComparator::Equal).map(|i| (i.span_y, i.dom_xy)),
-			Some((3, 6))
-		);
+		assert_eq!(shape(narrow).map(|i| (i.span_y, i.dom_xy)), Some((3, 6)));
 		// Three unit coefficients are another shape.
 		let units = [part(1, 0, 5), part(-1, 0, 1), part(-1, 0, 3)];
-		assert_eq!(injective_parts(units, LinComparator::Equal), None);
+		assert_eq!(shape(units), None);
 		// A scaled `y` keeps the shape as long as the values it takes stay
 		// within one row: `2·y` over `0..3` reaches `6`, below `10`.
 		let scaled = [part(1, 0, 5), part(-10, 0, 1), part(-2, 0, 3)];
-		assert_eq!(
-			injective_parts(scaled, LinComparator::Equal).map(|i| (i.d, i.span_y)),
-			Some((10, 6))
-		);
+		assert_eq!(shape(scaled).map(|i| (i.d, i.span_y)), Some((10, 6)));
 		// `2·y` over `0..5` reaches `10`, the next row.
 		let scaled_wide = [part(1, 0, 5), part(-10, 0, 1), part(-2, 0, 5)];
-		assert_eq!(injective_parts(scaled_wide, LinComparator::Equal), None);
+		assert_eq!(shape(scaled_wide), None);
 		// The AVR key of elitserien, `3·contestant + hap`, once the bye value
 		// is gone from `hap` and it is a Boolean view `2·b + 1`.
 		let avr = [part(3, 1, 14), part(2, 0, 1), part(-1, 4, 45)];
 		assert_eq!(
-			injective_parts(avr, LinComparator::Equal),
+			shape(avr),
 			Some(census::Injective {
 				d: 3,
 				dom_x: 14,
@@ -4293,7 +4448,7 @@ mod tests {
 		// unless the third is one, and then the scaled term reaches the next
 		// row.
 		let tied = [part(3, 0, 5), part(3, 0, 1), part(-1, 0, 20)];
-		assert_eq!(injective_parts(tied, LinComparator::Equal), None);
+		assert_eq!(shape(tied), None);
 		// Only an equality is the lookup.
 		assert_eq!(injective_parts(lookup, LinComparator::LessEq), None);
 		assert_eq!(injective_parts(lookup, LinComparator::NotEqual), None);

@@ -38,8 +38,8 @@ use std::{
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
 	lower::{
-		AtMostOneEncoding, CollectTerms, EncodeLevel, LoweringError, PseudoBooleanEncoding,
-		ReduceType,
+		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringError,
+		PseudoBooleanEncoding, ReduceType,
 	},
 	model::deserialize::{
 		Goal,
@@ -57,8 +57,8 @@ use tracing::{subscriber::set_default, warn};
 pub use crate::cli::Cli;
 use crate::{
 	cli::{
-		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliPseudoBooleanEncoding,
-		CliReduceType, CliSearchStrategy, CliSearchTrigger,
+		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliInjectivePropagation,
+		CliPseudoBooleanEncoding, CliReduceType, CliSearchStrategy, CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -155,6 +155,7 @@ impl<'a> Cli<'a> {
 			.count_budget(self.count_budget)
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
+			.injective(self.injective.into())
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -471,6 +472,17 @@ impl From<CliEncodeLevel> for EncodeLevel {
 	}
 }
 
+impl From<CliInjectivePropagation> for InjectivePropagation {
+	fn from(value: CliInjectivePropagation) -> Self {
+		match value {
+			CliInjectivePropagation::Bounds => InjectivePropagation::Bounds,
+			CliInjectivePropagation::TernaryBounds => InjectivePropagation::TernaryBounds,
+			CliInjectivePropagation::Domain => InjectivePropagation::Domain,
+			CliInjectivePropagation::Clauses => InjectivePropagation::Clauses,
+		}
+	}
+}
+
 impl From<CliPseudoBooleanEncoding> for PseudoBooleanEncoding {
 	fn from(value: CliPseudoBooleanEncoding) -> Self {
 		match value {
@@ -544,7 +556,8 @@ impl Display for SolutionWrap<'_> {
 #[cfg(test)]
 mod tests {
 	use huub::lower::{
-		AtMostOneEncoding, CollectTerms, EncodeLevel, Lowerer, PseudoBooleanEncoding, ReduceType,
+		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
+		PseudoBooleanEncoding, ReduceType,
 	};
 
 	use crate::cli::{Cli, CliReduceType};
@@ -578,6 +591,10 @@ mod tests {
 			Lowerer::DEFAULT_COLLECT_TERMS
 		);
 		assert_eq!(cli.collect_min, Lowerer::DEFAULT_COLLECT_MIN);
+		assert_eq!(
+			InjectivePropagation::from(cli.injective),
+			Lowerer::DEFAULT_INJECTIVE
+		);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);
 		assert_eq!(cli.cadical.conditioning, Lowerer::DEFAULT_CONDITIONING);

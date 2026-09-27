@@ -215,6 +215,14 @@ pub struct Cli<'a> {
 	/// gathers into a sum decision.
 	#[arg(long, value_name = "terms", default_value_t = DEFAULT_COLLECT_MIN, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_min: usize,
+	/// How a three-term linear equality that packs two decisions into one,
+	/// `xy = d·x + y` with `y` spanning fewer than `d` values, is handled: by
+	/// the two general bounds propagators, by one constant-time bounds
+	/// propagator specialised to it, by a domain consistent propagator that
+	/// also removes the holes, or as clauses over the equality literals of
+	/// its terms when the packed term has at most 4,096 values.
+	#[arg(long, value_enum, value_name = "consistency", default_value_t = CliInjectivePropagation::Bounds, help_heading = CLI_SECTION_INIT)]
+	pub(crate) injective: CliInjectivePropagation,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -306,6 +314,22 @@ pub(crate) enum CliEncodeLevel {
 	/// Additionally encode pseudo-Boolean constraints, with the encoding that
 	/// `--encode-pb` selects.
 	PseudoBoolean,
+}
+
+/// Propagation of the injective ternary linear equality exposed through the
+/// CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliInjectivePropagation {
+	/// Leave the row to the bounds propagators.
+	Bounds,
+	/// Post one constant-time bounds propagator specialised to the ternary
+	/// row.
+	TernaryBounds,
+	/// Post a domain consistent propagator on the row.
+	Domain,
+	/// State the row as clauses over the equality literals of its terms, when
+	/// the packed term is narrow enough.
+	Clauses,
 }
 
 /// Pseudo-Boolean encodings exposed through the CLI.
@@ -414,6 +438,7 @@ impl<'a> Cli<'a> {
 			count_budget: self.count_budget,
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
+			injective: self.injective,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -473,6 +498,7 @@ impl Debug for Cli<'_> {
 			.field("count_budget", &self.count_budget)
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)
+			.field("injective", &self.injective)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)

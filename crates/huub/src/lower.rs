@@ -156,6 +156,36 @@ struct GoalPolarity {
 	visited: FxHashSet<(Resolved<model::Decision<IntVal>>, Polarity)>,
 }
 
+/// How a three-term linear equality that packs two decisions into one, the
+/// injective ternary `xy = d·x + y`, is propagated.
+///
+/// The shape is what the flattening of a multi-dimensional array lookup
+/// produces: `x` carries the widest coefficient `d`, the values `y` takes span
+/// fewer than `d`, and `xy` a unit coefficient, so that every value of `xy`
+/// comes from at most one pair `(x, y)`. Bounds propagation on it is exact on
+/// the bounds already; what it drops is the holes, which the value-level
+/// constraints around such rows (elements, tables, uniqueness over the packed
+/// keys) would otherwise feed on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum InjectivePropagation {
+	/// Leave the row to the two bounds propagators, like any other three-term
+	/// constraint.
+	Bounds,
+	/// Post one bounds propagator specialised to the row, which enforces the
+	/// same bounds as the two general ones in constant time and explains each
+	/// bound with the fewest literals.
+	TernaryBounds,
+	/// Post a domain consistent propagator on the row, which removes every
+	/// value of each term that no pair of values of the other two reaches.
+	Domain,
+	/// State the row as clauses over the equality literals of its terms, so
+	/// that unit propagation removes what the domain consistent propagator
+	/// removes; rows whose packed term is too wide stay on the bounds
+	/// propagators.
+	Clauses,
+}
+
 /// Internal type to represent a complete [`Lowerer`] builder.
 #[derive(Builder)]
 #[builder(
@@ -207,6 +237,9 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// [`encode`](Lowerer::encode) asks for them to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_PB)]
 	encode_pb: PseudoBooleanEncoding,
+	/// How an injective ternary linear equality is propagated.
+	#[builder(default = Lowerer::DEFAULT_INJECTIVE)]
+	injective: InjectivePropagation,
 	/// Whether to enable inprocessing in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_INPROCESSING)]
 	inprocessing: bool,
@@ -414,6 +447,8 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode_amo: AtMostOneEncoding,
 	/// The encoding that pseudo-Boolean constraints are stated with.
 	pub(crate) encode_pb: PseudoBooleanEncoding,
+	/// How an injective ternary linear equality is propagated.
+	pub(crate) injective: InjectivePropagation,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -757,6 +792,13 @@ impl Lowerer {
 	/// The default value when [`encode_pb`](Lowerer::encode_pb) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_PB: PseudoBooleanEncoding = PseudoBooleanEncoding::Gte;
+	/// The default value when [`injective`](Lowerer::injective) is not
+	/// explicitly set.
+	///
+	/// The bounds propagators are the baseline the domain consistent
+	/// propagator is measured against; it stays opt-in until that measurement
+	/// says otherwise.
+	pub const DEFAULT_INJECTIVE: InjectivePropagation = InjectivePropagation::Bounds;
 	/// The default value when [`inprocessing`](Lowerer::inprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_INPROCESSING: bool = false;
@@ -875,6 +917,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			encode: complete.encode,
 			encode_amo: complete.encode_amo,
 			encode_pb: complete.encode_pb,
+			injective: complete.injective,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
 			preprocessing: complete.preprocessing,
@@ -946,6 +989,7 @@ impl LowererComplete<&mut Model> {
 			encode,
 			encode_amo,
 			encode_pb,
+			injective,
 			inprocessing,
 			int_eager_limit,
 			preprocessing,
@@ -1040,6 +1084,7 @@ impl LowererComplete<&mut Model> {
 				encode,
 				encode_amo,
 				encode_pb,
+				injective,
 			},
 		);
 		let lowered = model
@@ -1149,6 +1194,11 @@ impl<'a> LoweringContext<'a> {
 	/// The encoding that pseudo-Boolean constraints are stated with.
 	pub(crate) fn encode_pb(&self) -> PseudoBooleanEncoding {
 		self.options.encode_pb
+	}
+
+	/// How an injective ternary linear equality is propagated.
+	pub(crate) fn injective(&self) -> InjectivePropagation {
+		self.options.injective
 	}
 
 	/// Read a trailed value from the [`Model`] trail.
