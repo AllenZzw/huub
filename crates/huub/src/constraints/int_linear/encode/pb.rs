@@ -37,6 +37,17 @@ struct ModuloRun {
 	remainder: BTreeMap<DoubleIntVal, solver::View<bool>>,
 }
 
+/// The quotients and the remainders that a run of weighted literals can reach
+/// by a modulus, as [`modulo_totalized_sums`] prices them: the keys of a
+/// [`ModuloRun`] without its decisions.
+#[derive(Debug)]
+struct ModuloSums {
+	/// The quotients the run reaches, zero among them.
+	quotient: BTreeSet<DoubleIntVal>,
+	/// The remainders the run reaches, zero among them.
+	remainder: BTreeSet<DoubleIntVal>,
+}
+
 /// Encode that the weighted literals in `terms` sum to at most `bound`, with
 /// the network that `encoding` selects.
 ///
@@ -102,6 +113,42 @@ pub(crate) fn at_most_weighted(
 fn ceil_sqrt(n: DoubleIntVal) -> DoubleIntVal {
 	let root = n.isqrt();
 	if root * root < n { root + 1 } else { root }
+}
+
+/// An upper bound on the clauses that [`at_most_weighted`] states over terms
+/// of the given `weights` under `bound` with `encoding`, without stating any
+/// of them.
+///
+/// The walk is the encoder's own over the sums alone, and counts what the
+/// encoder would state: a totalizer node costs the sums of its two children
+/// and their product, and a modulo totalizer node its remainder pairs, two
+/// where they wrap, and its quotient pairs, two where a carry can raise them,
+/// less the pairs that raise the constant at zero and state nothing. It is a
+/// bound rather than a count only because a clause the solver finds satisfied
+/// at posting for any other reason is not kept.
+pub(crate) fn clauses(
+	weights: &[DoubleIntVal],
+	bound: DoubleIntVal,
+	encoding: PseudoBooleanEncoding,
+) -> usize {
+	match encoding {
+		PseudoBooleanEncoding::Gte => {
+			let (sums, clauses) = totalized_sums(weights, bound + 1);
+			clauses + usize::from(sums.contains(&(bound + 1)))
+		}
+		PseudoBooleanEncoding::Gmto => {
+			let modulus = ceil_sqrt(bound + 1);
+			let (quotient, remainder) = (bound / modulus, bound % modulus);
+			let (run, clauses) = modulo_totalized_sums(weights, modulus, quotient + 1);
+			let past = usize::from(run.quotient.contains(&(quotient + 1)));
+			let refused = if run.quotient.contains(&quotient) {
+				run.remainder.range(remainder + 1..).count()
+			} else {
+				0
+			};
+			clauses + past + refused
+		}
+	}
 }
 
 /// The quotient and the remainder by `modulus` of the sum of `terms`, as the
@@ -180,6 +227,70 @@ fn modulo_totalized(
 	Ok(run)
 }
 
+/// The quotients and the remainders that [`modulo_totalized`] would give a run
+/// of the given `weights`, and the clauses it would state on the way, without
+/// creating a decision.
+///
+/// It follows [`modulo_totalized`] step for step, so that the two cannot
+/// disagree on what a run reaches; the test on the encoding holds them to it.
+fn modulo_totalized_sums(
+	weights: &[DoubleIntVal],
+	modulus: DoubleIntVal,
+	over: DoubleIntVal,
+) -> (ModuloSums, usize) {
+	let mut run = ModuloSums {
+		quotient: BTreeSet::from([0]),
+		remainder: BTreeSet::from([0]),
+	};
+	match weights {
+		[] => return (run, 0),
+		&[weight] => {
+			let (quotient, remainder) = (weight / modulus, weight % modulus);
+			if quotient > 0 {
+				let _ = run.quotient.insert(quotient.min(over));
+			}
+			if remainder > 0 {
+				let _ = run.remainder.insert(remainder);
+			}
+			return (run, 0);
+		}
+		_ => {}
+	}
+	let (left, right) = weights.split_at(weights.len() / 2);
+	let (left, left_clauses) = modulo_totalized_sums(left, modulus, over);
+	let (right, right_clauses) = modulo_totalized_sums(right, modulus, over);
+	let wraps = left
+		.remainder
+		.iter()
+		.any(|&a| right.remainder.iter().any(|&b| a + b >= modulus));
+	let mut clauses = left_clauses + right_clauses;
+	// A pair that raises the constant at zero states a clause the lowering
+	// drops as satisfied, so it is walked for the sums it reaches and priced
+	// at nothing.
+	for &a in &left.remainder {
+		for &b in &right.remainder {
+			if a + b < modulus {
+				let _ = run.remainder.insert(a + b);
+				clauses += usize::from(a + b > 0);
+			} else {
+				let _ = run.remainder.insert(a + b - modulus);
+				clauses += 1 + usize::from(a + b > modulus);
+			}
+		}
+	}
+	for &a in &left.quotient {
+		for &b in &right.quotient {
+			let _ = run.quotient.insert((a + b).min(over));
+			clauses += usize::from(a + b > 0);
+			if wraps && a + b < over {
+				let _ = run.quotient.insert(a + b + 1);
+				clauses += 1;
+			}
+		}
+	}
+	(run, clauses)
+}
+
 /// The sums a run of weighted literals can reach, each with the decision that
 /// reaching it raises, and each at or past `over` folded onto `over` itself.
 ///
@@ -227,6 +338,32 @@ fn totalized(
 		}
 	}
 	Ok(sums)
+}
+
+/// The sums that [`totalized`] would give a run of the given `weights`, and the
+/// clauses it would state on the way, without creating a decision.
+///
+/// It follows [`totalized`] step for step, so that the two cannot disagree on
+/// what a run reaches; the test on the encoding holds them to it.
+fn totalized_sums(weights: &[DoubleIntVal], over: DoubleIntVal) -> (BTreeSet<DoubleIntVal>, usize) {
+	if weights.len() < 2 {
+		return (weights.iter().map(|&w| w.min(over)).collect(), 0);
+	}
+	let (left, right) = weights.split_at(weights.len() / 2);
+	let (left, left_clauses) = totalized_sums(left, over);
+	let (right, right_clauses) = totalized_sums(right, over);
+	let sums = left
+		.iter()
+		.chain(&right)
+		.copied()
+		.chain(
+			left.iter()
+				.flat_map(|&a| right.iter().map(move |&b| (a + b).min(over))),
+		)
+		.collect();
+	let clauses =
+		left_clauses + right_clauses + left.len() + right.len() + left.len() * right.len();
+	(sums, clauses)
 }
 
 impl ModuloRun {

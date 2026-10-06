@@ -155,6 +155,9 @@ impl<'a> Cli<'a> {
 			.encode_amo(self.encode_amo.into())
 			.encode_pb(self.encode_pb.into())
 			.encode_count(self.encode_count)
+			.maybe_encode_max_terms(self.encode_max_terms)
+			.maybe_encode_max_ratio(self.encode_max_ratio)
+			.maybe_encode_max_clauses(self.encode_max_clauses)
 			.count_budget(self.count_budget)
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
@@ -602,6 +605,9 @@ mod tests {
 			Lowerer::DEFAULT_ENCODE_PB
 		);
 		assert_eq!(cli.encode_count, Lowerer::DEFAULT_ENCODE_COUNT);
+		assert_eq!(cli.encode_max_terms, Lowerer::DEFAULT_ENCODE_MAX_TERMS);
+		assert_eq!(cli.encode_max_ratio, Lowerer::DEFAULT_ENCODE_MAX_RATIO);
+		assert_eq!(cli.encode_max_clauses, Lowerer::DEFAULT_ENCODE_MAX_CLAUSES);
 		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
 		assert_eq!(
 			CollectTerms::from(cli.collect_terms),

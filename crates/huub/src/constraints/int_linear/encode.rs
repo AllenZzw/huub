@@ -17,11 +17,14 @@ mod cardinality;
 mod pb;
 
 pub(crate) use self::{
-	amo::{at_most_one, exactly_one},
-	cardinality::{at_most_decision, at_most_k, decision_clauses, equal_decision},
-	pb::at_most_weighted,
+	amo::{at_most_one, clauses as amo_clauses, exactly_one},
+	cardinality::{
+		at_most_decision, at_most_k, clauses as at_most_k_clauses, decision_clauses, equal_decision,
+	},
+	pb::{at_most_weighted, clauses as at_most_weighted_clauses},
 };
 use crate::{
+	constraints::int_linear::DoubleIntVal,
 	lower::{LoweringContext, LoweringError},
 	solver::{self, BoolView},
 };
@@ -129,6 +132,42 @@ pub(crate) fn disjunction(
 		}
 	}
 	Ok(())
+}
+
+/// Whether the per-row limits of the lowering admit encoding a constraint of
+/// `n` literals whose bound is `bound` out of the `total` the literals can
+/// reach, and that `clauses` clauses would state.
+///
+/// The limits are read in the order of their cost. The count of terms and the
+/// bound come with the shape, while the clause count is computed only when a
+/// limit on it is set, because pricing a pseudo-Boolean constraint walks the
+/// sums its totalizer would reach. The ratio is compared cross-multiplied so
+/// that no division rounds it.
+pub(crate) fn row_admitted(
+	slv: &LoweringContext<'_>,
+	n: usize,
+	bound: DoubleIntVal,
+	total: DoubleIntVal,
+	clauses: impl FnOnce() -> usize,
+) -> bool {
+	if slv.encode_max_terms().is_some_and(|max| n > max) {
+		return false;
+	}
+	if slv
+		.encode_max_ratio()
+		.is_some_and(|percent| bound.saturating_mul(100) > total.saturating_mul(wide(percent)))
+	{
+		return false;
+	}
+	slv.encode_max_clauses().is_none_or(|max| clauses() <= max)
+}
+
+/// A count of terms as a value a bound is compared with.
+///
+/// The conversion only fails past the range of the wide type, which no term
+/// count reaches, and saturating there keeps the comparison sound.
+pub(crate) fn wide(n: usize) -> DoubleIntVal {
+	DoubleIntVal::try_from(n).unwrap_or(DoubleIntVal::MAX)
 }
 
 /// Encode that `a` and `b` take the same value.

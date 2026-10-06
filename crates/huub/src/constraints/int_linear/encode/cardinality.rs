@@ -76,6 +76,39 @@ pub(crate) fn at_most_k(
 	slv.add_clause(reif.clause([!run[k]]))
 }
 
+/// An upper bound on the clauses that [`at_most_k`] states over `n` literals
+/// with the bound `k`, without building any of them.
+///
+/// The network is the one [`counted`] builds to read position `k`, at three
+/// clauses per comparator, and the reading is one clause. It is a bound rather
+/// than a count because the padding and the constant folding of the merges
+/// only ever remove comparators.
+pub(crate) fn clauses(n: usize, k: usize) -> usize {
+	if k >= n {
+		return 0;
+	}
+	comparators(n, (k + 1).next_power_of_two())
+		.saturating_mul(3)
+		.saturating_add(1)
+}
+
+/// The comparators that [`counted`] spends sorting `n` literals in blocks of
+/// `width`, a power of two, and folding the blocks together, before any of
+/// its constant folding removes one.
+fn comparators(n: usize, width: usize) -> usize {
+	// The number of merge stages a Batcher network of this width takes.
+	let stages = width.trailing_zeros() as usize;
+	let blocks = n.div_ceil(width);
+	// Sorting `width` literals takes `(k^2 - k + 4) * 2^(k - 2) - 1`
+	// comparators, and merging two sorted runs of that length and keeping the
+	// greater half takes `width * (k + 2) / 2`.
+	let sort = (stages * stages - stages + 4) * width / 4 - 1;
+	let merge = width * (stages + 2) / 2;
+	blocks
+		.saturating_mul(sort)
+		.saturating_add(blocks.saturating_sub(1).saturating_mul(merge))
+}
+
 /// The literals sorted greatest first, far enough to read position `reads`.
 ///
 /// Output `i` is raised by any `i + 1` of the literals holding and by nothing
@@ -113,18 +146,7 @@ fn counted(
 /// [`at_most_decision`] states over `n` literals for a bound that takes `reach`
 /// values, without building any of them.
 pub(crate) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize {
-	let width = reach.next_power_of_two();
-	// The number of merge stages a Batcher network of this width takes.
-	let stages = width.trailing_zeros() as usize;
-	let blocks = n.div_ceil(width);
-	// Sorting `width` literals takes `(k^2 - k + 4) * 2^(k - 2) - 1`
-	// comparators, and merging two sorted runs of that length and keeping the
-	// greater half takes `width * (k + 2) / 2`.
-	let sort = (stages * stages - stages + 4) * width / 4 - 1;
-	let merge = width * (stages + 2) / 2;
-	let comparators = blocks
-		.saturating_mul(sort)
-		.saturating_add((blocks - 1).saturating_mul(merge));
+	let comparators = comparators(n, reach.next_power_of_two());
 	// Every comparator states three clauses, and three more where the reading
 	// has to recover a literal from an output. Each value the bound takes is
 	// then channelled onto the output beside it, in one clause per value or in

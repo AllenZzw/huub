@@ -48,7 +48,10 @@ use crate::{
 		NO_REASON, Propagator, SimplificationStatus, reason_ty,
 	},
 	helpers::overflow::{OverflowMode, OverflowPossible},
-	lower::{CollectTerms, EncodeLevel, InjectivePropagation, LoweringContext, LoweringError},
+	lower::{
+		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringContext,
+		LoweringError,
+	},
 	model::{self, expressions::proposition::PropositionConstraint},
 	solver::{
 		self, Decision, IntLitMeaning, Polarity, queue::PriorityLevel, view::integer::IntView,
@@ -886,25 +889,33 @@ fn lower_normalized(
 			}
 			BoolShape::AllButOne => {
 				census::record(slv, comparator, reified, &terms, "bool-allbutone", None);
-				if one_of && let Some(fwd) = reif.forward() {
+				if one_of
+					&& let Some(fwd) = reif.forward()
+					&& one_of_admitted(slv, terms.len(), amo, true)
+				{
 					let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
 					return encode::exactly_one(slv, &lits, amo, fwd);
 				}
 			}
 			BoolShape::ExactlyOne => {
 				census::record(slv, comparator, reified, &terms, "bool-exactly-one", None);
-				if encoding && (terms.len() == 2 || one_of) {
+				if encoding {
 					let lits = bool_lits(&terms);
 					match (lits.as_slice(), reif.forward()) {
 						(&[a, b], _) => return encode::xor(slv, a, b, reif),
-						(_, Some(fwd)) => return encode::exactly_one(slv, &lits, amo, fwd),
-						(_, None) => {}
+						(_, Some(fwd)) if one_of && one_of_admitted(slv, lits.len(), amo, true) => {
+							return encode::exactly_one(slv, &lits, amo, fwd);
+						}
+						_ => {}
 					}
 				}
 			}
 			BoolShape::AtMostOne => {
 				census::record(slv, comparator, reified, &terms, "bool-atmostone", None);
-				if one_of && let Some(fwd) = reif.forward() {
+				if one_of
+					&& let Some(fwd) = reif.forward()
+					&& one_of_admitted(slv, terms.len(), amo, false)
+				{
 					let lits = bool_lits(&terms);
 					return encode::at_most_one(slv, &lits, amo, fwd);
 				}
@@ -930,14 +941,27 @@ fn lower_normalized(
 			}
 			BoolShape::Cardinality => {
 				census::record(slv, comparator, reified, &terms, "bool-cardinality", None);
+				let n = terms.len();
+				let equality = comparator == LinComparator::Equal;
+				// An equality is two networks, one over the literals and one
+				// over their negations, and is priced as both.
+				let clauses = |k: usize| {
+					encode::at_most_k_clauses(n, k)
+						+ if equality {
+							encode::at_most_k_clauses(n, n - k)
+						} else {
+							0
+						}
+				};
 				if slv.encode_level() >= EncodeLevel::Cardinality
 					&& let Some(fwd) = reif.forward()
 					&& let Ok(k) = usize::try_from(k)
+					&& encode::row_admitted(slv, n, encode::wide(k), encode::wide(n), || clauses(k))
 				{
 					let lits = bool_lits(&terms);
-					if comparator == LinComparator::Equal {
+					if equality {
 						let rest = lits.iter().map(|&l| !l).collect_vec();
-						encode::at_most_k(slv, &rest, lits.len() - k, fwd)?;
+						encode::at_most_k(slv, &rest, n - k, fwd)?;
 					}
 					return encode::at_most_k(slv, &lits, k, fwd);
 				}
@@ -950,12 +974,26 @@ fn lower_normalized(
 				{
 					let (weighted, bound) = bool_weights(&terms, rhs);
 					let pb = slv.encode_pb();
-					if comparator == LinComparator::Equal {
-						let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
-						let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
-						encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
+					let equality = comparator == LinComparator::Equal;
+					let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
+					// An equality is two totalizers, one over the literals and
+					// one over their negations, and is priced as both.
+					let clauses = || {
+						let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
+						encode::at_most_weighted_clauses(&weights, bound, pb)
+							+ if equality {
+								encode::at_most_weighted_clauses(&weights, total - bound, pb)
+							} else {
+								0
+							}
+					};
+					if encode::row_admitted(slv, weighted.len(), bound, total, clauses) {
+						if equality {
+							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
+							encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
+						}
+						return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
 					}
-					return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
 				}
 			}
 		};
@@ -1062,6 +1100,20 @@ fn normalize_rhs(
 		}
 	}
 	NormalizedRhs::Value(value.div_euclid(divisor))
+}
+
+/// Whether the per-row limits admit encoding an at-most-one or exactly-one
+/// constraint over `n` literals with `amo`; the bound such a constraint counts
+/// to is one.
+fn one_of_admitted(
+	slv: &LoweringContext<'_>,
+	n: usize,
+	amo: AtMostOneEncoding,
+	exactly: bool,
+) -> bool {
+	encode::row_admitted(slv, n, 1, encode::wide(n), || {
+		encode::amo_clauses(n, amo, exactly)
+	})
 }
 
 /// Post the bounds consistent propagator for `terms <= rhs` selected by
@@ -1866,8 +1918,9 @@ mod tests {
 		constraints::int_linear::{
 			BoolShape, DoubleIntVal, InjectiveRoles, LinComparator, LinearScheduling,
 			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape,
-			census, count_reading, encode::decision_clauses, gcd, injective_parts, normalize_rhs,
-			unique_assignment,
+			census, count_reading,
+			encode::{amo_clauses, at_most_k_clauses, at_most_weighted_clauses, decision_clauses},
+			gcd, injective_parts, normalize_rhs, unique_assignment,
 		},
 		lower::{
 			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
@@ -2391,6 +2444,275 @@ mod tests {
 		assert_eq!(costs(3, AtMostOneEncoding::Product), (10, 26));
 		// Thirty literals fill a grid of five rows and six columns.
 		assert_eq!(costs(30, AtMostOneEncoding::Product), (24, 115));
+	}
+
+	/// The price of the at-most-one family is the clause count that lowering
+	/// keeps, for both networks, both constraints, and every width up to one
+	/// past where the grid becomes the smaller network.
+	#[test]
+	fn test_encode_at_most_one_priced_exactly() {
+		for n in 3..=40 {
+			for amo in [AtMostOneEncoding::Ladder, AtMostOneEncoding::Product] {
+				for exactly in [false, true] {
+					let mut prb = Model::default();
+					let lits = prb.new_bool_decisions(n);
+					let builder = prb.linear(sum_of(&lits));
+					if exactly {
+						builder.eq(1).post().unwrap();
+					} else {
+						builder.le(1).post().unwrap();
+					}
+					let (slv, _): (Solver, _) = prb
+						.lower()
+						.encode(EncodeLevel::AtMostOne)
+						.encode_amo(amo)
+						.to_solver()
+						.unwrap();
+					assert_eq!(
+						slv.init_statistics().clauses,
+						amo_clauses(n, amo, exactly),
+						"n = {n}, {amo:?}, exactly = {exactly}"
+					);
+				}
+			}
+		}
+	}
+
+	/// The price of a cardinality network is never below the clauses that
+	/// lowering states, under either comparator, and it is the count itself
+	/// where the literals fill their blocks and nothing folds out.
+	#[test]
+	fn test_encode_cardinality_priced_as_a_bound() {
+		let mut exact = 0;
+		for n in 4..=24 {
+			for k in 2..n - 1 {
+				for equality in [false, true] {
+					let mut prb = Model::default();
+					let lits = prb.new_bool_decisions(n);
+					let builder = prb.linear(sum_of(&lits));
+					let rhs = IntVal::try_from(k).unwrap();
+					if equality {
+						builder.eq(rhs).post().unwrap();
+					} else {
+						builder.le(rhs).post().unwrap();
+					}
+					let (slv, _): (Solver, _) = prb
+						.lower()
+						.encode(EncodeLevel::Cardinality)
+						.to_solver()
+						.unwrap();
+					let stated = slv.init_statistics().clauses;
+					let priced = at_most_k_clauses(n, k)
+						+ if equality {
+							at_most_k_clauses(n, n - k)
+						} else {
+							0
+						};
+					assert!(
+						priced >= stated,
+						"n = {n}, k = {k}, equality = {equality}: priced {priced} under {stated}"
+					);
+					exact += usize::from(priced == stated);
+				}
+			}
+		}
+		assert!(exact > 0, "the bound is never the count itself");
+	}
+
+	/// The price of a pseudo-Boolean constraint follows the totalizer it
+	/// would build sum for sum, so it is the clause count that lowering keeps,
+	/// for both encodings and both comparators.
+	#[test]
+	fn test_encode_pseudo_boolean_priced_exactly() {
+		// A fixed sequence of weights, so that every run prices the same
+		// constraints.
+		let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed
+		};
+		let mut checked = 0;
+		for n in 2..=9 {
+			for _ in 0..8 {
+				let weights = (0..n)
+					.map(|_| IntVal::try_from(next() % 9 + 1).unwrap())
+					.collect_vec();
+				// Equal weights are a cardinality constraint, and a common
+				// divisor is folded out before the shape is read, which would
+				// price other weights than these.
+				let divisor = weights
+					.iter()
+					.fold(0, |g, &w| gcd(g, u64::try_from(w).unwrap()));
+				if weights.iter().all_equal() || divisor != 1 {
+					continue;
+				}
+				let total: IntVal = weights.iter().sum();
+				// A weight past the bound fixes its literal before lowering,
+				// and so does one the bound cannot do without under an
+				// equality; the bounds between leave every term to the
+				// encoder.
+				let widest = *weights.iter().max().unwrap();
+				let (lo, hi) = (widest, total - widest);
+				if lo > hi {
+					continue;
+				}
+				for rhs in [lo, (lo + hi) / 2, hi] {
+					for equality in [false, true] {
+						for pb in [PseudoBooleanEncoding::Gte, PseudoBooleanEncoding::Gmto] {
+							let mut prb = Model::default();
+							let lits = prb.new_bool_decisions(n);
+							let sum =
+								lits[1..].iter().zip(&weights[1..]).fold(
+									IntLinearExp::from(lits[0] * weights[0]),
+									|acc, (&l, &w)| acc + l * w,
+								);
+							// The totalizer's tree follows the order of the
+							// terms, which is the order the expression
+							// holds them in.
+							let wide = sum
+								.terms
+								.values()
+								.map(|&w| DoubleIntVal::from(w))
+								.collect_vec();
+							let builder = prb.linear(sum);
+							let posted = if equality {
+								builder.eq(rhs).post()
+							} else {
+								builder.le(rhs).post()
+							};
+							// A bound no subset of the weights meets is refused
+							// at posting, and there is then nothing to price.
+							if posted.is_err() {
+								continue;
+							}
+							let Ok((slv, _)): Result<(Solver, _), _> = prb
+								.lower()
+								.encode(EncodeLevel::PseudoBoolean)
+								.encode_pb(pb)
+								.to_solver()
+							else {
+								continue;
+							};
+							// Only the weighted shape is priced; a bound the
+							// weights make trivial or degenerate is a clause.
+							if slv.init_statistics().auxiliary_decisions == 0 {
+								continue;
+							}
+							let (bound, total) =
+								(DoubleIntVal::from(rhs), DoubleIntVal::from(total));
+							let priced = at_most_weighted_clauses(&wide, bound, pb)
+								+ if equality {
+									at_most_weighted_clauses(&wide, total - bound, pb)
+								} else {
+									0
+								};
+							assert_eq!(
+								priced,
+								slv.init_statistics().clauses,
+								"{weights:?} {} {rhs} by {pb:?}",
+								if equality { "=" } else { "<=" }
+							);
+							checked += 1;
+						}
+					}
+				}
+			}
+		}
+		assert!(checked > 100, "only {checked} constraints priced");
+	}
+
+	/// Each per-row limit leaves a constraint to its propagators exactly past
+	/// the limit and encodes it at the limit, and the limits are read by the
+	/// three families alone: a clause is a clause whatever they say.
+	///
+	/// The limits are given as the most terms, the greatest percentage, and
+	/// the most clauses, each unset when `None`.
+	#[test]
+	fn test_encode_row_limits_fall_through_past_the_limit() {
+		type Limits = (Option<usize>, Option<usize>, Option<usize>);
+		let propagators = |mut prb: Model, level: EncodeLevel, (terms, ratio, clauses): Limits| {
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(level)
+				.maybe_encode_max_terms(terms)
+				.maybe_encode_max_ratio(ratio)
+				.maybe_encode_max_clauses(clauses)
+				.to_solver()
+				.unwrap();
+			slv.init_statistics().propagators
+		};
+
+		// At-most-one over five literals: the ladder is twenty clauses, and a
+		// bound of one in five is twenty percent.
+		let at_most_one = |limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(5);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			propagators(prb, EncodeLevel::AtMostOne, limits)
+		};
+		assert_eq!(at_most_one((None, None, None)), 0);
+		assert_eq!(at_most_one((Some(5), None, None)), 0);
+		assert_eq!(at_most_one((Some(4), None, None)), 1);
+		assert_eq!(at_most_one((None, Some(20), None)), 0);
+		assert_eq!(at_most_one((None, Some(19), None)), 1);
+		assert_eq!(at_most_one((None, None, Some(20))), 0);
+		assert_eq!(at_most_one((None, None, Some(19))), 1);
+
+		// Three of six literals, under both comparators: the bound is half of
+		// the literals, and an equality is priced as two networks.
+		let cardinality = |equality: bool, limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(6);
+			let builder = prb.linear(sum_of(&lits));
+			if equality {
+				builder.eq(3).post().unwrap();
+			} else {
+				builder.le(3).post().unwrap();
+			}
+			propagators(prb, EncodeLevel::Cardinality, limits)
+		};
+		let one = at_most_k_clauses(6, 3);
+		assert_eq!(cardinality(false, (None, Some(50), None)), 0);
+		assert_eq!(cardinality(false, (None, Some(49), None)), 1);
+		assert_eq!(cardinality(true, (None, Some(49), None)), 2);
+		assert_eq!(cardinality(false, (None, None, Some(one))), 0);
+		assert_eq!(cardinality(true, (None, None, Some(2 * one))), 0);
+		assert_eq!(cardinality(true, (None, None, Some(2 * one - 1))), 2);
+
+		// Weights one to four under a bound of five: half of what they reach.
+		let pseudo_boolean = |limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(4);
+			prb.linear(lits[0] * 1 + lits[1] * 2 + lits[2] * 3 + lits[3] * 4)
+				.le(5)
+				.post()
+				.unwrap();
+			propagators(prb, EncodeLevel::PseudoBoolean, limits)
+		};
+		let gte = at_most_weighted_clauses(&[1, 2, 3, 4], 5, PseudoBooleanEncoding::Gte);
+		assert_eq!(pseudo_boolean((None, Some(50), None)), 0);
+		assert_eq!(pseudo_boolean((None, Some(49), None)), 1);
+		assert_eq!(pseudo_boolean((Some(3), None, None)), 1);
+		assert_eq!(pseudo_boolean((None, None, Some(gte))), 0);
+		assert_eq!(pseudo_boolean((None, None, Some(gte - 1))), 1);
+
+		// Not all of three is one clause at the clause level, and the limits
+		// do not reach it.
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(3);
+		prb.linear(sum_of(&lits)).le(2).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Degenerate)
+			.encode_max_terms(1)
+			.encode_max_ratio(0)
+			.encode_max_clauses(0)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().propagators, 0);
+		assert_eq!(slv.init_statistics().clauses, 1);
 	}
 
 	/// The ladder costs auxiliary decisions, so the degenerate level must leave

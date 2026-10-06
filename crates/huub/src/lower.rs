@@ -112,8 +112,12 @@ pub enum CollectTerms {
 /// [`Ord`] agrees with that order — a shape belonging to level `L` is encoded
 /// exactly when the selected level is at least `L`.
 ///
-/// The count of literals into a decision is not a level but its own switch,
-/// [`Lowerer::encode_count`].
+/// Every level past [`EncodeLevel::Degenerate`] is read under the per-row
+/// limits of the lowering ([`Lowerer::encode_max_terms`],
+/// [`Lowerer::encode_max_ratio`], and [`Lowerer::encode_max_clauses`]), which
+/// leave a constraint the level would encode to its propagators when it is
+/// too wide, too dense, or too expensive. The count of literals into a
+/// decision is not a level but its own switch, [`Lowerer::encode_count`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum EncodeLevel {
@@ -238,6 +242,20 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// its propagators.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_COUNT)]
 	encode_count: bool,
+	/// The most clauses that one at-most-one, cardinality, or pseudo-Boolean
+	/// constraint may be stated in; one that would take more is left to its
+	/// propagators although [`encode`](Lowerer::encode) reaches its level.
+	/// Unset, no constraint is refused for its size.
+	encode_max_clauses: Option<usize>,
+	/// The greatest bound, as a percentage of what the terms can reach, at
+	/// which a cardinality or pseudo-Boolean constraint is still encoded; the
+	/// at-most-one family counts as a bound of one. Unset, no constraint is
+	/// refused for its bound.
+	encode_max_ratio: Option<usize>,
+	/// The most terms that an at-most-one, cardinality, or pseudo-Boolean
+	/// constraint may have and still be encoded. Unset, no constraint is
+	/// refused for its width.
+	encode_max_terms: Option<usize>,
 	/// The encoding that pseudo-Boolean constraints are stated with, when
 	/// [`encode`](Lowerer::encode) asks for them to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_PB)]
@@ -457,6 +475,13 @@ pub(crate) struct LoweringOptions {
 	/// Whether a count of Boolean terms into an integer decision is stated as
 	/// a cardinality network.
 	pub(crate) encode_count: bool,
+	/// The most clauses one encoded constraint may be stated in, if limited.
+	pub(crate) encode_max_clauses: Option<usize>,
+	/// The greatest bound, as a percentage of what the terms can reach, that
+	/// is still encoded, if limited.
+	pub(crate) encode_max_ratio: Option<usize>,
+	/// The most terms an encoded constraint may have, if limited.
+	pub(crate) encode_max_terms: Option<usize>,
 	/// The encoding that pseudo-Boolean constraints are stated with.
 	pub(crate) encode_pb: PseudoBooleanEncoding,
 	/// How an injective ternary linear equality is propagated.
@@ -812,6 +837,15 @@ impl Lowerer {
 	/// rather than as a level of the Boolean ladder, and leaving it to its
 	/// propagators is the baseline of that measurement.
 	pub const DEFAULT_ENCODE_COUNT: bool = false;
+	/// The value that [`encode_max_clauses`](Lowerer::encode_max_clauses) has
+	/// when it is not explicitly set: no limit.
+	pub const DEFAULT_ENCODE_MAX_CLAUSES: Option<usize> = None;
+	/// The value that [`encode_max_ratio`](Lowerer::encode_max_ratio) has when
+	/// it is not explicitly set: no limit.
+	pub const DEFAULT_ENCODE_MAX_RATIO: Option<usize> = None;
+	/// The value that [`encode_max_terms`](Lowerer::encode_max_terms) has when
+	/// it is not explicitly set: no limit.
+	pub const DEFAULT_ENCODE_MAX_TERMS: Option<usize> = None;
 	/// The default value when [`encode_pb`](Lowerer::encode_pb) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_PB: PseudoBooleanEncoding = PseudoBooleanEncoding::Gte;
@@ -948,6 +982,9 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			encode: complete.encode,
 			encode_amo: complete.encode_amo,
 			encode_count: complete.encode_count,
+			encode_max_clauses: complete.encode_max_clauses,
+			encode_max_ratio: complete.encode_max_ratio,
+			encode_max_terms: complete.encode_max_terms,
 			encode_pb: complete.encode_pb,
 			injective: complete.injective,
 			inprocessing: complete.inprocessing,
@@ -1022,6 +1059,9 @@ impl LowererComplete<&mut Model> {
 			encode,
 			encode_amo,
 			encode_count,
+			encode_max_clauses,
+			encode_max_ratio,
+			encode_max_terms,
 			encode_pb,
 			injective,
 			inprocessing,
@@ -1119,6 +1159,9 @@ impl LowererComplete<&mut Model> {
 				encode,
 				encode_amo,
 				encode_count,
+				encode_max_clauses,
+				encode_max_ratio,
+				encode_max_terms,
 				encode_pb,
 				injective,
 				linear_scheduling,
@@ -1232,6 +1275,22 @@ impl<'a> LoweringContext<'a> {
 	/// turned into clauses rather than left to a propagator.
 	pub(crate) fn encode_level(&self) -> EncodeLevel {
 		self.options.encode
+	}
+
+	/// The most clauses one encoded constraint may be stated in, if limited.
+	pub(crate) fn encode_max_clauses(&self) -> Option<usize> {
+		self.options.encode_max_clauses
+	}
+
+	/// The greatest bound, as a percentage of what the terms can reach, that
+	/// is still encoded, if limited.
+	pub(crate) fn encode_max_ratio(&self) -> Option<usize> {
+		self.options.encode_max_ratio
+	}
+
+	/// The most terms an encoded constraint may have, if limited.
+	pub(crate) fn encode_max_terms(&self) -> Option<usize> {
+		self.options.encode_max_terms
 	}
 
 	/// The encoding that pseudo-Boolean constraints are stated with.

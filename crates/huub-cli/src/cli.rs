@@ -207,6 +207,20 @@ pub struct Cli<'a> {
 	/// its propagators, at any `--encode` level.
 	#[arg(long, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_count: bool,
+	/// Leave an at-most-one, cardinality, or pseudo-Boolean constraint with
+	/// more terms than this to its propagators, although `--encode` reaches
+	/// its level.
+	#[arg(long, value_name = "terms", help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_max_terms: Option<usize>,
+	/// Leave a cardinality or pseudo-Boolean constraint whose bound is more
+	/// than this percentage of what its terms can reach to its propagators;
+	/// the at-most-one family counts as a bound of one.
+	#[arg(long, value_name = "percent", help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_max_ratio: Option<usize>,
+	/// Leave an at-most-one, cardinality, or pseudo-Boolean constraint that
+	/// would be stated in more clauses than this to its propagators.
+	#[arg(long, value_name = "clauses", help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_max_clauses: Option<usize>,
 	/// Total number of clauses that counting constraints may be encoded into,
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
@@ -456,6 +470,9 @@ impl<'a> Cli<'a> {
 			encode_amo: self.encode_amo,
 			encode_pb: self.encode_pb,
 			encode_count: self.encode_count,
+			encode_max_terms: self.encode_max_terms,
+			encode_max_ratio: self.encode_max_ratio,
+			encode_max_clauses: self.encode_max_clauses,
 			count_budget: self.count_budget,
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
@@ -518,6 +535,9 @@ impl Debug for Cli<'_> {
 			.field("encode_amo", &self.encode_amo)
 			.field("encode_pb", &self.encode_pb)
 			.field("encode_count", &self.encode_count)
+			.field("encode_max_terms", &self.encode_max_terms)
+			.field("encode_max_ratio", &self.encode_max_ratio)
+			.field("encode_max_clauses", &self.encode_max_clauses)
 			.field("count_budget", &self.count_budget)
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)

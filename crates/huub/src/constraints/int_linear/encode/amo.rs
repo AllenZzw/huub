@@ -25,6 +25,24 @@ pub(crate) fn at_most_one(
 	}
 }
 
+/// The clauses that [`at_most_one`] or, when `exactly`, [`exactly_one`] states
+/// over `n` literals with `encoding`, without stating any of them.
+///
+/// Both networks are stated in full whatever the literals are, so the count
+/// is exact rather than a bound; it follows the construction below clause for
+/// clause.
+pub(crate) fn clauses(n: usize, encoding: AtMostOneEncoding, exactly: bool) -> usize {
+	let ladder = |n: usize, exactly: bool| 4 * n + if exactly { 2 } else { 0 };
+	match encoding {
+		AtMostOneEncoding::Ladder => ladder(n, exactly),
+		AtMostOneEncoding::Product if n == 0 => ladder(n, exactly),
+		AtMostOneEncoding::Product => {
+			let (rows, cols) = grid(n);
+			2 * n + rows + cols + ladder(rows, exactly) + ladder(cols, false)
+		}
+	}
+}
+
 /// Encode that exactly one literal in `lits` holds, with the network that
 /// `encoding` selects.
 ///
