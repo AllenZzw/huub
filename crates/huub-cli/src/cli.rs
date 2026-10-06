@@ -202,6 +202,11 @@ pub struct Cli<'a> {
 	/// `--encode` reaches the level that encodes them.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliPseudoBooleanEncoding::Gte, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_pb: CliPseudoBooleanEncoding,
+	/// State a count of Boolean terms into an integer decision as one
+	/// cardinality network read in both directions, rather than leaving it to
+	/// its propagators, at any `--encode` level.
+	#[arg(long, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_count: bool,
 	/// Total number of clauses that counting constraints may be encoded into,
 	/// after which the counts that follow are left to their propagators.
 	#[arg(long, value_name = "clauses", default_value_t = DEFAULT_COUNT_BUDGET, help_heading = CLI_SECTION_INIT)]
@@ -314,9 +319,6 @@ pub(crate) enum CliEncodeLevel {
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// constant, using a cardinality network read in one direction.
 	Cardinality,
-	/// Additionally encode the cardinality constraints whose bound is a
-	/// decision, using a cardinality network read in both directions.
-	CardinalityInt,
 	/// Additionally encode pseudo-Boolean constraints, with the encoding that
 	/// `--encode-pb` selects.
 	PseudoBoolean,
@@ -453,6 +455,7 @@ impl<'a> Cli<'a> {
 			encode: self.encode,
 			encode_amo: self.encode_amo,
 			encode_pb: self.encode_pb,
+			encode_count: self.encode_count,
 			count_budget: self.count_budget,
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
@@ -514,6 +517,7 @@ impl Debug for Cli<'_> {
 			.field("encode", &self.encode)
 			.field("encode_amo", &self.encode_amo)
 			.field("encode_pb", &self.encode_pb)
+			.field("encode_count", &self.encode_count)
 			.field("count_budget", &self.count_budget)
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)

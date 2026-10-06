@@ -961,11 +961,13 @@ fn lower_normalized(
 		};
 	} else if let Some((lits, term, count_rhs)) = bool_count_shape(&terms, comparator, rhs) {
 		census::record(slv, comparator, reified, &terms, "bool-count-int", None);
-		// A bound that is a decision rather than a constant is its own
-		// level, because reading a network in both directions is its own
-		// encoding. A fully reified constraint is still left to the
-		// propagators, as it is for every other counting shape.
-		if slv.encode_level() >= EncodeLevel::CardinalityInt
+		// A bound that is a decision rather than a constant is its own switch
+		// rather than a level of the ladder: it is the shape that gathering
+		// like Boolean terms creates, so it is measured beside that rewrite,
+		// and reading a network in both directions is its own encoding. A
+		// fully reified constraint is still left to the propagators, as it is
+		// for every other counting shape.
+		if slv.encode_count()
 			&& let Some(fwd) = encode::Reified::new(r, full_reif).forward()
 			&& encode_bool_count(
 				slv,
@@ -1862,10 +1864,10 @@ mod tests {
 	use crate::{
 		IntSet, IntVal,
 		constraints::int_linear::{
-			BoolShape, DoubleIntVal, InjectiveRoles, LinComparator,
-			LinearScheduling, NormalizedRhs, TermPart, UniqueSolution, admits_one_solution,
-			bezout, bool_shape, census, count_reading, encode::decision_clauses, gcd,
-			injective_parts, normalize_rhs, unique_assignment,
+			BoolShape, DoubleIntVal, InjectiveRoles, LinComparator, LinearScheduling,
+			NormalizedRhs, TermPart, UniqueSolution, admits_one_solution, bezout, bool_shape,
+			census, count_reading, encode::decision_clauses, gcd, injective_parts, normalize_rhs,
+			unique_assignment,
 		},
 		lower::{
 			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
@@ -1905,8 +1907,16 @@ mod tests {
 			(LinearScheduling::Eager, None, "Bounds"),
 			(LinearScheduling::Slack, None, "Slack"),
 			(LinearScheduling::SlackEntailment, None, "Slack"),
-			(LinearScheduling::Slack, Some(LinearScheduling::Eager), "Bounds"),
-			(LinearScheduling::Eager, Some(LinearScheduling::Slack), "Slack"),
+			(
+				LinearScheduling::Slack,
+				Some(LinearScheduling::Eager),
+				"Bounds",
+			),
+			(
+				LinearScheduling::Eager,
+				Some(LinearScheduling::Slack),
+				"Slack",
+			),
 		] {
 			let mut prb = Model::default();
 			let x = prb.new_int_decision(0..=5);
@@ -1916,11 +1926,7 @@ mod tests {
 				.maybe_scheduling(own)
 				.post()
 				.unwrap();
-			let (slv, _): (Solver, _) = prb
-				.lower()
-				.linear_scheduling(option)
-				.to_solver()
-				.unwrap();
+			let (slv, _): (Solver, _) = prb.lower().linear_scheduling(option).to_solver().unwrap();
 			let propagators = slv
 				.engine
 				.borrow()
@@ -2669,7 +2675,7 @@ mod tests {
 		                 rhs: IntVal,
 		                 reif: usize,
 		                 collect: CollectTerms,
-		                 level: EncodeLevel| {
+		                 count: bool| {
 			let mut prb = Model::default();
 			let lits = prb.new_bool_decisions(coefs.len());
 			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
@@ -2703,7 +2709,7 @@ mod tests {
 			}
 			let Ok((mut slv, map)): Result<(Solver, _), _> = prb
 				.lower()
-				.encode(level)
+				.encode_count(count)
 				.collect_terms(collect)
 				.collect_min(3)
 				.to_solver()
@@ -2747,21 +2753,14 @@ mod tests {
 			for cmp in 0..3 {
 				for rhs in [2, 5, 8] {
 					for reif in 0..3 {
-						let plain = solutions(
-							coefs,
-							ints,
-							cmp,
-							rhs,
-							reif,
-							CollectTerms::Off,
-							EncodeLevel::None,
-						);
+						let plain =
+							solutions(coefs, ints, cmp, rhs, reif, CollectTerms::Off, false);
 						for collect in [CollectTerms::EqualBool, CollectTerms::EqualAll] {
-							for level in [EncodeLevel::None, EncodeLevel::CardinalityInt] {
+							for count in [false, true] {
 								assert_eq!(
 									plain,
-									solutions(coefs, ints, cmp, rhs, reif, collect, level),
-									"coefs = {coefs:?}, ints = {ints:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, collect = {collect:?}, level = {level:?}"
+									solutions(coefs, ints, cmp, rhs, reif, collect, count),
+									"coefs = {coefs:?}, ints = {ints:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, collect = {collect:?}, count = {count}"
 								);
 							}
 						}
@@ -2782,7 +2781,7 @@ mod tests {
 	/// position.
 	#[test]
 	fn test_encode_bool_count_matches_propagators() {
-		let solutions = |n: usize, lo: IntVal, hi: IntVal, reified: bool, level: EncodeLevel| {
+		let solutions = |n: usize, lo: IntVal, hi: IntVal, reified: bool, count: bool| {
 			let mut prb = Model::default();
 			let lits = prb.new_bool_decisions(n);
 			let y = prb.new_int_decision(lo..=hi);
@@ -2803,7 +2802,8 @@ mod tests {
 			if posted.is_err() {
 				return None;
 			}
-			let Ok((mut slv, map)): Result<(Solver, _), _> = prb.lower().encode(level).to_solver()
+			let Ok((mut slv, map)): Result<(Solver, _), _> =
+				prb.lower().encode_count(count).to_solver()
 			else {
 				return None;
 			};
@@ -2854,8 +2854,8 @@ mod tests {
 					continue;
 				}
 				assert_eq!(
-					solutions(n, lo, hi, reified, EncodeLevel::None),
-					solutions(n, lo, hi, reified, EncodeLevel::CardinalityInt),
+					solutions(n, lo, hi, reified, false),
+					solutions(n, lo, hi, reified, true),
 					"n = {n}, y in {lo}..={hi}, reified = {reified}"
 				);
 			}
@@ -3369,7 +3369,7 @@ mod tests {
 			}
 			let (mut slv, map): (Solver, _) = prb
 				.lower()
-				.encode(EncodeLevel::CardinalityInt)
+				.encode_count(true)
 				.count_budget(budget)
 				.to_solver()
 				.unwrap();
@@ -3414,14 +3414,13 @@ mod tests {
 		let c = prb.new_bool_decision();
 		let y = prb.new_int_decision(0..=3);
 		prb.linear(a * 1 + b * 1 + c * 1 - y).eq(0).post().unwrap();
-		prb.expect_solutions_encoded(
+		prb.expect_solutions_count_encoded(
 			&[
 				ModelView::from(a),
 				ModelView::from(b),
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, false, true, 1
@@ -3448,14 +3447,13 @@ mod tests {
 			.implied_by(r)
 			.post()
 			.unwrap();
-		prb.expect_solutions_encoded(
+		prb.expect_solutions_count_encoded(
 			&[
 				ModelView::from(a),
 				ModelView::from(b),
 				ModelView::from(y),
 				ModelView::from(r),
 			],
-			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, 0, false
     false, false, 0, true
@@ -3485,7 +3483,7 @@ mod tests {
 			.eq(0)
 			.post()
 			.unwrap();
-		prb.expect_solutions_encoded(
+		prb.expect_solutions_count_encoded(
 			&[
 				ModelView::from(a),
 				ModelView::from(b),
@@ -3493,7 +3491,6 @@ mod tests {
 				ModelView::from(d),
 				ModelView::from(y),
 			],
-			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, true, 1
     false, false, true, false, 1
@@ -3521,14 +3518,13 @@ mod tests {
 			.eq(0)
 			.post()
 			.unwrap();
-		prb.expect_solutions_encoded(
+		prb.expect_solutions_count_encoded(
 			&[
 				ModelView::from(a),
 				ModelView::from(b),
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, true, true, 1
@@ -3547,14 +3543,13 @@ mod tests {
 		let c = prb.new_bool_decision();
 		let y = prb.new_int_decision(0..=2);
 		prb.linear(a * 1 + b * 1 + c * 1 - y).le(1).post().unwrap();
-		prb.expect_solutions_encoded(
+		prb.expect_solutions_count_encoded(
 			&[
 				ModelView::from(a),
 				ModelView::from(b),
 				ModelView::from(c),
 				ModelView::from(y),
 			],
-			EncodeLevel::CardinalityInt,
 			expect![[r#"
     false, false, false, 0
     false, false, false, 1
@@ -3594,7 +3589,7 @@ mod tests {
 		                 n: usize,
 		                 rhs: IntVal,
 		                 equality: bool,
-		                 level: EncodeLevel| {
+		                 count: bool| {
 			let mut prb = Model::default();
 			let bools = (0..n).map(|_| prb.new_bool_decision()).collect_vec();
 			let y = prb.new_int_decision(lo..=hi);
@@ -3619,7 +3614,7 @@ mod tests {
 				.map(ModelView::from)
 				.chain([ModelView::from(y)])
 				.collect_vec();
-			let (mut slv, map): (Solver, _) = prb.lower().encode(level).to_solver().ok()?;
+			let (mut slv, map): (Solver, _) = prb.lower().encode_count(count).to_solver().ok()?;
 			let vars = vars
 				.iter()
 				.map(|v| map.get_any(&mut slv, v.clone()))
@@ -3642,16 +3637,8 @@ mod tests {
 							for equality in [true, false] {
 								let hi = lo + width;
 								assert_eq!(
-									solutions(scale, lo, hi, n, rhs, equality, EncodeLevel::None),
-									solutions(
-										scale,
-										lo,
-										hi,
-										n,
-										rhs,
-										equality,
-										EncodeLevel::CardinalityInt
-									),
+									solutions(scale, lo, hi, n, rhs, equality, false),
+									solutions(scale, lo, hi, n, rhs, equality, true),
 									"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
 								);
 							}
@@ -3662,15 +3649,15 @@ mod tests {
 		}
 	}
 
-	/// The count into a decision belongs to its own level, so the level below
-	/// leaves it to a propagator and its own level takes the propagator away.
+	/// The count into a decision is its own switch: no level of the ladder
+	/// encodes it, and the switch encodes it at every level.
 	///
 	/// The solutions are the same either way, so the propagator count is what
 	/// separates the two: the arm replaces the pair of bounds propagators that
 	/// an unreified equality posts.
 	#[test]
-	fn test_encode_count_needs_its_own_level() {
-		let propagators = |level: EncodeLevel| {
+	fn test_encode_count_is_its_own_switch() {
+		let propagators = |level: EncodeLevel, count: bool| {
 			let mut prb = Model::default();
 			let lits = prb.new_bool_decisions(4);
 			let y = prb.new_int_decision(0..=4);
@@ -3678,16 +3665,26 @@ mod tests {
 				.iter()
 				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
 			prb.linear(sum).eq(y).post().unwrap();
-			let (slv, _): (Solver, _) = prb.lower().encode(level).to_solver().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(level)
+				.encode_count(count)
+				.to_solver()
+				.unwrap();
 			slv.init_statistics().propagators
 		};
-		let below = propagators(EncodeLevel::Cardinality);
+		let left = propagators(EncodeLevel::None, false);
 		assert_eq!(
-			below - 2,
-			propagators(EncodeLevel::CardinalityInt),
-			"the arm should take away the two propagators of an unreified equality"
+			left,
+			propagators(EncodeLevel::PseudoBoolean, false),
+			"no level of the ladder should touch the count"
 		);
-		assert_eq!(below, propagators(EncodeLevel::AtMostOne));
+		assert_eq!(
+			left - 2,
+			propagators(EncodeLevel::None, true),
+			"the switch should take away the two propagators of an unreified equality"
+		);
+		assert_eq!(left - 2, propagators(EncodeLevel::PseudoBoolean, true));
 	}
 
 	/// A wider `ExactlyOne` costs an auxiliary decision, so it is not

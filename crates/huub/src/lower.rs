@@ -111,6 +111,9 @@ pub enum CollectTerms {
 /// variants are declared from least to most encoding so that the derived
 /// [`Ord`] agrees with that order — a shape belonging to level `L` is encoded
 /// exactly when the selected level is at least `L`.
+///
+/// The count of literals into a decision is not a level but its own switch,
+/// [`Lowerer::encode_count`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum EncodeLevel {
@@ -130,9 +133,6 @@ pub enum EncodeLevel {
 	/// Additionally encode the cardinality constraints whose bound is a
 	/// constant, using a cardinality network read in one direction.
 	Cardinality,
-	/// Additionally encode the cardinality constraints whose bound is a
-	/// decision, using a cardinality network read in both directions.
-	CardinalityInt,
 	/// Additionally encode pseudo-Boolean constraints, with the encoding that
 	/// a [`PseudoBooleanEncoding`] selects.
 	PseudoBoolean,
@@ -233,6 +233,11 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// [`encode`](Lowerer::encode) asks for it to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_AMO)]
 	encode_amo: AtMostOneEncoding,
+	/// Whether a count of Boolean terms into an integer decision is stated as
+	/// one cardinality network read in both directions, rather than left to
+	/// its propagators.
+	#[builder(default = Lowerer::DEFAULT_ENCODE_COUNT)]
+	encode_count: bool,
 	/// The encoding that pseudo-Boolean constraints are stated with, when
 	/// [`encode`](Lowerer::encode) asks for them to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_PB)]
@@ -449,6 +454,9 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode: EncodeLevel,
 	/// The encoding that the at-most-one family is stated with.
 	pub(crate) encode_amo: AtMostOneEncoding,
+	/// Whether a count of Boolean terms into an integer decision is stated as
+	/// a cardinality network.
+	pub(crate) encode_count: bool,
 	/// The encoding that pseudo-Boolean constraints are stated with.
 	pub(crate) encode_pb: PseudoBooleanEncoding,
 	/// How an injective ternary linear equality is propagated.
@@ -796,6 +804,14 @@ impl Lowerer {
 	/// The default value when [`encode_amo`](Lowerer::encode_amo) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_AMO: AtMostOneEncoding = AtMostOneEncoding::Ladder;
+	/// The default value when [`encode_count`](Lowerer::encode_count) is not
+	/// explicitly set.
+	///
+	/// The count into a decision is the shape that gathering like Boolean
+	/// terms creates, so whether to encode it is measured beside that rewrite
+	/// rather than as a level of the Boolean ladder, and leaving it to its
+	/// propagators is the baseline of that measurement.
+	pub const DEFAULT_ENCODE_COUNT: bool = false;
 	/// The default value when [`encode_pb`](Lowerer::encode_pb) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_PB: PseudoBooleanEncoding = PseudoBooleanEncoding::Gte;
@@ -931,6 +947,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			count_budget: complete.count_budget,
 			encode: complete.encode,
 			encode_amo: complete.encode_amo,
+			encode_count: complete.encode_count,
 			encode_pb: complete.encode_pb,
 			injective: complete.injective,
 			inprocessing: complete.inprocessing,
@@ -1004,6 +1021,7 @@ impl LowererComplete<&mut Model> {
 			count_budget,
 			encode,
 			encode_amo,
+			encode_count,
 			encode_pb,
 			injective,
 			inprocessing,
@@ -1100,6 +1118,7 @@ impl LowererComplete<&mut Model> {
 				count_budget,
 				encode,
 				encode_amo,
+				encode_count,
 				encode_pb,
 				injective,
 				linear_scheduling,
@@ -1201,6 +1220,12 @@ impl<'a> LoweringContext<'a> {
 	/// The encoding that the at-most-one family is stated with.
 	pub(crate) fn encode_amo(&self) -> AtMostOneEncoding {
 		self.options.encode_amo
+	}
+
+	/// Whether a count of Boolean terms into an integer decision is stated as
+	/// a cardinality network rather than left to its propagators.
+	pub(crate) fn encode_count(&self) -> bool {
+		self.options.encode_count
 	}
 
 	/// The amount of the Boolean linear constraint population that is to be

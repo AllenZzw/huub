@@ -154,6 +154,7 @@ impl<'a> Cli<'a> {
 			.encode(self.encode.into())
 			.encode_amo(self.encode_amo.into())
 			.encode_pb(self.encode_pb.into())
+			.encode_count(self.encode_count)
 			.count_budget(self.count_budget)
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
@@ -469,7 +470,6 @@ impl From<CliEncodeLevel> for EncodeLevel {
 			CliEncodeLevel::Degenerate => EncodeLevel::Degenerate,
 			CliEncodeLevel::AtMostOne => EncodeLevel::AtMostOne,
 			CliEncodeLevel::Cardinality => EncodeLevel::Cardinality,
-			CliEncodeLevel::CardinalityInt => EncodeLevel::CardinalityInt,
 			CliEncodeLevel::PseudoBoolean => EncodeLevel::PseudoBoolean,
 		}
 	}
@@ -601,6 +601,7 @@ mod tests {
 			PseudoBooleanEncoding::from(cli.encode_pb),
 			Lowerer::DEFAULT_ENCODE_PB
 		);
+		assert_eq!(cli.encode_count, Lowerer::DEFAULT_ENCODE_COUNT);
 		assert_eq!(cli.count_budget, Lowerer::DEFAULT_COUNT_BUDGET);
 		assert_eq!(
 			CollectTerms::from(cli.collect_terms),

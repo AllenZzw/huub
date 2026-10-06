@@ -18,7 +18,9 @@ use crate::{
 		Conflict,
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
 	},
-	lower::{AtMostOneEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding},
+	lower::{
+		AtMostOneEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap, PseudoBooleanEncoding,
+	},
 	model::{Model, deserialize::AnyView as ModelView},
 	solver::{
 		AnyView as SolverView, IntLitMeaning, LiteralStrategy, Solver, Status, Valuation, Value,
@@ -369,6 +371,26 @@ impl Model {
 		slv.expect_solutions(&vars, expected);
 	}
 
+	/// [`Model::expect_solutions_encoded`] with the count of literals into a
+	/// decision stated as a network, and no level of the ladder selected.
+	pub(crate) fn expect_solutions_count_encoded<V: Into<ModelView> + Clone>(
+		self,
+		vars: &[V],
+		expected: Expect,
+	) {
+		assert_eq!(
+			self.solutions_lowered(
+				vars,
+				EncodeLevel::None,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
+			self.solutions_lowered_count(vars),
+			"the encoding of the count does not have the solutions of the propagators"
+		);
+		self.expect_solutions(vars, expected);
+	}
+
 	/// Check the solutions of the model against `expected` twice: once with
 	/// every Boolean linear shape left to its propagator, and once with the
 	/// shapes up to `level` encoded into clauses instead.
@@ -436,16 +458,35 @@ impl Model {
 		amo: AtMostOneEncoding,
 		pb: PseudoBooleanEncoding,
 	) -> Vec<Vec<Value>> {
-		// A model that lowering already refuses has no solutions, which is what
-		// an encoding of it must be held to as well.
-		let Ok((mut slv, map)): Result<(Solver, _), _> = self
+		let lowered = self
 			.clone()
 			.lower()
 			.encode(level)
 			.encode_amo(amo)
 			.encode_pb(pb)
-			.to_solver()
-		else {
+			.to_solver();
+		Self::solutions_of(lowered, vars)
+	}
+
+	/// The sorted solutions over `vars` of the model lowered with the count of
+	/// literals into a decision stated as a network, and nothing else encoded.
+	pub(crate) fn solutions_lowered_count<V: Into<ModelView> + Clone>(
+		&self,
+		vars: &[V],
+	) -> Vec<Vec<Value>> {
+		let lowered = self.clone().lower().encode_count(true).to_solver();
+		Self::solutions_of(lowered, vars)
+	}
+
+	/// The sorted solutions over `vars` of a lowered model, or none when the
+	/// lowering was refused.
+	fn solutions_of<V: Into<ModelView> + Clone>(
+		lowered: Result<(Solver, LoweringMap), LoweringError>,
+		vars: &[V],
+	) -> Vec<Vec<Value>> {
+		// A model that lowering already refuses has no solutions, which is what
+		// an encoding of it must be held to as well.
+		let Ok((mut slv, map)) = lowered else {
 			return Vec::new();
 		};
 		let vars = vars
