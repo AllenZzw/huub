@@ -256,9 +256,14 @@ impl Definition {
 
 #[cfg(test)]
 mod tests {
+	use itertools::Itertools;
+
 	use crate::{
 		IntVal,
 		constraints::int_linear::collect::{equal_all_coefficients, equal_coefficients},
+		lower::CollectTerms,
+		model::{Model, deserialize::AnyView as ModelView},
+		solver::{Solver, Status},
 	};
 
 	/// Boolean and integer terms count together, coefficients are grouped as
@@ -330,5 +335,120 @@ mod tests {
 		assert_eq!(equal_coefficients(&[1, 1, 1], 2, 3), vec![1]);
 		// A minimum below two is read as two: one term is no group.
 		assert_eq!(equal_coefficients(&[2, 3, 3], 0, 1), vec![3]);
+	}
+
+	/// as it is: once with the definitional equalities left to their
+	/// propagators, and once with the counts among them stated into the sum
+	/// decisions by the cardinality networks.
+	///
+	/// The Boolean coefficient patterns cover two groups, a group beside a
+	/// stray term, a group of unit terms beside a scaled group, a group beside
+	/// an integer term with and without a scale, and a plain count that the
+	/// rewrite must leave alone. The integer patterns cover an integer group
+	/// beside a Boolean one, a Boolean and an integer term sharing a
+	/// coefficient, both signs of one coefficient, an integer group alone, and
+	/// one coefficient over every term, which nothing may gather. Every
+	/// comparator and every reification is taken over each.
+	#[test]
+	fn test_collect_terms_matches_propagators() {
+		let solutions = |coefs: &[IntVal],
+		                 ints: &[IntVal],
+		                 cmp: usize,
+		                 rhs: IntVal,
+		                 reif: usize,
+		                 collect: CollectTerms,
+		                 count: bool| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(coefs.len());
+			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+			let mut sum = lits[0] * coefs[0] + lits[1] * coefs[1];
+			for (&l, &c) in lits.iter().zip(coefs).skip(2) {
+				sum += l * c;
+			}
+			for &scale in ints {
+				let x = prb.new_int_decision(0..=2);
+				vars.push(ModelView::from(x));
+				sum += x * scale;
+			}
+			let r = (reif > 0).then(|| prb.new_bool_decision());
+			if let Some(r) = r {
+				vars.push(ModelView::from(r));
+			}
+			let lin = prb.linear(sum);
+			let lin = match cmp {
+				0 => lin.le(rhs),
+				1 => lin.eq(rhs),
+				_ => lin.ne(rhs),
+			};
+			let posted = match (reif, r) {
+				(1, Some(r)) => lin.implied_by(r).post(),
+				(_, Some(r)) => lin.reified_by(r).post(),
+				(_, None) => lin.post(),
+			};
+			// A model the builder already refuses has no solutions to compare.
+			if posted.is_err() {
+				return None;
+			}
+			let Ok((mut slv, map)): Result<(Solver, _), _> = prb
+				.lower()
+				.encode_count(count)
+				.collect_terms(collect)
+				.collect_min(3)
+				.to_solver()
+			else {
+				return None;
+			};
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			Some(solns)
+		};
+		let bool_patterns: [&[IntVal]; 5] = [
+			&[2, 2, 2, 3, 3, 3],
+			&[2, 2, 2, 1],
+			&[1, 1, 1, 2, 2, 2],
+			&[3, 3, 3, 3, 5],
+			&[2, 2, 2, 2],
+		];
+		let int_patterns: [(&[IntVal], &[IntVal]); 5] = [
+			(&[3, 2, 2, 2], &[3, 3]),
+			(&[3, 3, 5], &[3]),
+			(&[2, 5], &[2, -2, 2]),
+			(&[2, 5], &[1, 1, 1]),
+			(&[2, 2], &[2, 2]),
+		];
+		let patterns = bool_patterns
+			.iter()
+			.flat_map(|&coefs| [(coefs, &[][..]), (coefs, &[1][..]), (coefs, &[2][..])])
+			.chain(int_patterns)
+			.collect_vec();
+		for (coefs, ints) in patterns {
+			for cmp in 0..3 {
+				for rhs in [2, 5, 8] {
+					for reif in 0..3 {
+						let plain =
+							solutions(coefs, ints, cmp, rhs, reif, CollectTerms::Off, false);
+						for collect in [CollectTerms::EqualBool, CollectTerms::EqualAll] {
+							for count in [false, true] {
+								assert_eq!(
+									plain,
+									solutions(coefs, ints, cmp, rhs, reif, collect, count),
+									"coefs = {coefs:?}, ints = {ints:?}, cmp = {cmp}, rhs = {rhs}, reif = {reif}, collect = {collect:?}, count = {count}"
+								);
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }

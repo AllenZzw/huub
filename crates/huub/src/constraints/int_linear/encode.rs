@@ -10,11 +10,13 @@
 //! [`cardinality`], and the pseudo-Boolean constraints in [`pb`]; their
 //! entry points are re-exported here.
 //!
-//! [`bool_shape`]: super::bool_shape
+//! [`bool_shape`]: crate::constraints::int_linear::shape::bool_shape
 
 mod amo;
 mod cardinality;
 mod pb;
+
+use itertools::Itertools;
 
 pub(crate) use self::{
 	amo::{at_most_one, clauses as amo_clauses, exactly_one},
@@ -24,9 +26,11 @@ pub(crate) use self::{
 	pb::{at_most_weighted, clauses as at_most_weighted_clauses},
 };
 use crate::{
+	IntVal,
+	actions::{IntDecisionActions, IntInspectionActions},
 	constraints::int_linear::DoubleIntVal,
 	lower::{LoweringContext, LoweringError},
-	solver::{self, BoolView},
+	solver::{self, BoolView, IntLitMeaning},
 };
 
 /// A reification that asks only that a constraint follows from it.
@@ -243,5 +247,514 @@ impl Reified {
 			(Some(r), false) => Reified::Implied(r),
 			(None, _) => Reified::Plain,
 		}
+	}
+}
+
+/// Encode `count(lits) + term = rhs`, or `<=` when `equality` is false, by
+/// channelling a cardinality network onto the order literals of `term`.
+///
+/// Returns whether the constraint was stated, which is [`false`] where a bound
+/// falls outside what the shape can name and the propagators keep it.
+///
+/// Neither direction of the constraint needs a network to be read backwards.
+/// An upper bound on the count is one network over the literals, paired with
+/// the order literals of the term. A lower bound is the same statement about
+/// how many literals are *false*, which is an upper bound over their negations,
+/// so it is a second network of the same kind rather than a converse of the
+/// first.
+pub(crate) fn encode_bool_count(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	term: solver::View<IntVal>,
+	rhs: DoubleIntVal,
+	equality: bool,
+	reif: Forward,
+) -> Result<bool, LoweringError> {
+	/// A bound read off `term`, as the order literals that stand for its
+	/// values, which is how a bound that is a decision rather than a constant
+	/// reaches an encoder.
+	///
+	/// The values are those of whichever reading of the constraint was taken,
+	/// so for the complement they are the values of `n - bound`.
+	struct DecisionBound {
+		/// `at_least[i]` holds exactly when the bound is at least `i + 1`. It
+		/// runs one place past the greatest value the bound takes, where the
+		/// literal is the constant that turns the clause beside it into the
+		/// refusal of a count the bound cannot reach.
+		at_least: Vec<solver::View<bool>>,
+		/// The literal that holds where the bound is not negative, needed only
+		/// where it can be, since no output of a network stands beside it.
+		floor: Option<solver::View<bool>>,
+		/// The literal that holds where the bound is past what the literals can
+		/// reach. No count follows a bound that no number of literals reaches,
+		/// so an equality refuses that bound outright rather than comparing it
+		/// against an output the network does not have.
+		cap: Option<solver::View<bool>>,
+	}
+
+	let n = lits.len();
+	let width = DoubleIntVal::try_from(n).expect("a term count fits in the double width");
+	let (min, max) = term.bounds(slv);
+
+	// The bound is `rhs - term`, whose `j`th value is `term <= rhs - j`, which
+	// is the negation of an order literal. Each value the bound takes is one
+	// such literal, and the values it takes come from the term's own.
+	let (hi, lo) = (rhs - DoubleIntVal::from(min), rhs - DoubleIntVal::from(max));
+	let Some((reach, complemented)) = count_reading(n, lo, hi, equality) else {
+		return Ok(false);
+	};
+	// Priced before the bound is read off the term, because reading it creates
+	// the order literals it is read as, which is part of what the budget
+	// refuses.
+	let clauses = decision_clauses(n, reach, equality);
+	if !slv.count_clauses_fit(clauses) {
+		return Ok(false);
+	}
+	let decision_bound = |slv: &mut LoweringContext<'_>| -> Option<DecisionBound> {
+		// The literal that holds exactly where the bound is at least `j`.
+		let lit = |slv: &mut LoweringContext<'_>, j: DoubleIntVal| {
+			let value = IntVal::try_from(rhs - j + 1).ok()?;
+			Some(!term.lit(slv, IntLitMeaning::GreaterEq(value)))
+		};
+		let mut at_least = Vec::with_capacity(reach);
+		for i in 0..reach {
+			let i = DoubleIntVal::try_from(i).ok()? + 1;
+			// The complement counts `n - bound`, which is at least `i` exactly
+			// where the bound falls short of `n - i + 1`.
+			at_least.push(if complemented {
+				!lit(slv, width - i + 1)?
+			} else {
+				lit(slv, i)?
+			});
+		}
+		// Asking for a literal creates it, so each is asked for only where a
+		// reading that uses it meets a bound that can pass it.
+		let below = if lo < 0 { Some(lit(slv, 0)?) } else { None };
+		let above = if equality && hi > width {
+			Some(lit(slv, width + 1)?)
+		} else {
+			None
+		};
+		// The floor of one reading is the cap of the other: the complement is
+		// not negative exactly where the bound does not pass the literals, and
+		// it passes them exactly where the bound is negative.
+		let (floor, cap) = if complemented {
+			(above.map(|l| !l), below.map(|l| !l))
+		} else {
+			(below, above)
+		};
+		Some(DecisionBound {
+			at_least,
+			floor,
+			cap,
+		})
+	};
+
+	let Some(bound) = decision_bound(slv) else {
+		return Ok(false);
+	};
+	slv.spend_count_clauses(clauses);
+	let negated = complemented.then(|| lits.iter().map(|&l| !l).collect_vec());
+	let lits = negated.as_deref().unwrap_or(lits);
+	if equality {
+		// One network read in both directions states the whole equality. Read
+		// in one direction it would state `count <= bound` alone, and the
+		// converse would take a second network over the other side.
+		equal_decision(slv, lits, &bound.at_least, bound.floor, bound.cap, reif)?;
+	} else {
+		at_most_decision(slv, lits, &bound.at_least, bound.floor, reif)?;
+	}
+	Ok(true)
+}
+
+/// The reading of `count(lits) = rhs - term` that the encoder takes, as how far
+/// it has to resolve its count and whether it counts the negated literals.
+///
+/// The bound is `rhs - term`, running over `lo..=hi`, and the reach is one past
+/// the greatest value it takes, which is what the network's width follows from.
+/// An equality states the same thing counted either way about, since
+/// `count(lits) = bound` is `count(!lits) = n - bound`, so a bound that sits
+/// high over its literals is a low one over their negations and the reading
+/// that resolves the fewer values has the narrower network.
+///
+/// Only the equality has the choice. The complement of `count <= bound` is
+/// `count >= n - bound`, which asks for an output to be forced up rather than
+/// refused, and a network that states only the one direction has nothing to
+/// force it with.
+///
+/// [`None`] where a bound below one leaves every literal forced, which the
+/// clause-level shapes state without a network and this one has no output for.
+pub(crate) fn count_reading(
+	n: usize,
+	lo: DoubleIntVal,
+	hi: DoubleIntVal,
+	equality: bool,
+) -> Option<(usize, bool)> {
+	let reach = |greatest: DoubleIntVal| -> Option<usize> {
+		let reach = usize::try_from(greatest.saturating_add(1)).ok()?.min(n);
+		(reach > 0).then_some(reach)
+	};
+	let width = DoubleIntVal::try_from(n).expect("a term count fits in the double width");
+	let direct = reach(hi)?;
+	Some(
+		equality
+			.then(|| reach(width - lo))
+			.flatten()
+			.filter(|&reach| reach < direct)
+			.map_or((direct, false), |reach| (reach, true)),
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use expect_test::expect;
+
+	use crate::{
+		constraints::int_linear::encode::{
+			at_most_k_clauses, at_most_weighted_clauses, count_reading,
+		},
+		lower::{EncodeLevel, PseudoBooleanEncoding},
+		model::Model,
+		solver::Solver,
+		tests::sum_of,
+	};
+
+	/// An equality states the same thing counted either way about, so the
+	/// reading whose network is narrower is the one taken, and only an equality
+	/// has a second reading to take.
+	#[test]
+	fn test_count_reading_prefers_the_narrower_side() {
+		for (n, lo, hi, equality, reading) in [
+			// A bound low over its literals is read as it stands.
+			(12, 0, 3, true, Some((4, false))),
+			// One high over them is read over their negations, where three
+			// values stand for what would otherwise take twelve.
+			(12, 10, 12, true, Some((3, true))),
+			// The same bound at most, which has no second reading.
+			(12, 10, 12, false, Some((12, false))),
+			// A bound that passes the literals still reaches no further.
+			(12, 2, 20, true, Some((11, true))),
+			// Neither reading resolves fewer than the one value.
+			(12, 12, 12, true, Some((1, true))),
+			// A bound below one leaves no output to state it against.
+			(12, -4, -1, true, None),
+		] {
+			assert_eq!(
+				count_reading(n, lo, hi, equality),
+				reading,
+				"n = {n}, bound in {lo}..={hi}, equality = {equality}"
+			);
+		}
+	}
+
+	#[test]
+	fn test_encode_all_false() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(0).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_false_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(0)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_true() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(3).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Clause,
+			expect![[r#"
+    true, true, true"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_true_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(2)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, true, false
+    true, false, false
+    true, true, true"#]],
+		);
+	}
+
+	/// Each per-row limit leaves a constraint to its propagators exactly past
+	/// the limit and encodes it at the limit, and the limits are read by the
+	/// three families alone: a clause is a clause whatever they say.
+	///
+	/// The limits are given as the most terms, the greatest percentage, and
+	/// the most clauses, each unset when `None`.
+	#[test]
+	fn test_encode_row_limits_fall_through_past_the_limit() {
+		type Limits = (Option<usize>, Option<usize>, Option<usize>);
+		let propagators = |mut prb: Model, level: EncodeLevel, (terms, ratio, clauses): Limits| {
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(level)
+				.maybe_encode_max_terms(terms)
+				.maybe_encode_max_ratio(ratio)
+				.maybe_encode_max_clauses(clauses)
+				.to_solver()
+				.unwrap();
+			slv.init_statistics().propagators
+		};
+
+		// At-most-one over five literals: the ladder is twenty clauses, and a
+		// bound of one in five is twenty percent.
+		let at_most_one = |limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(5);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			propagators(prb, EncodeLevel::AtMostOne, limits)
+		};
+		assert_eq!(at_most_one((None, None, None)), 0);
+		assert_eq!(at_most_one((Some(5), None, None)), 0);
+		assert_eq!(at_most_one((Some(4), None, None)), 1);
+		assert_eq!(at_most_one((None, Some(20), None)), 0);
+		assert_eq!(at_most_one((None, Some(19), None)), 1);
+		assert_eq!(at_most_one((None, None, Some(20))), 0);
+		assert_eq!(at_most_one((None, None, Some(19))), 1);
+
+		// Three of six literals, under both comparators: the bound is half of
+		// the literals, and an equality is priced as two networks.
+		let cardinality = |equality: bool, limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(6);
+			let builder = prb.linear(sum_of(&lits));
+			if equality {
+				builder.eq(3).post().unwrap();
+			} else {
+				builder.le(3).post().unwrap();
+			}
+			propagators(prb, EncodeLevel::Cardinality, limits)
+		};
+		let one = at_most_k_clauses(6, 3);
+		assert_eq!(cardinality(false, (None, Some(50), None)), 0);
+		assert_eq!(cardinality(false, (None, Some(49), None)), 1);
+		assert_eq!(cardinality(true, (None, Some(49), None)), 2);
+		assert_eq!(cardinality(false, (None, None, Some(one))), 0);
+		assert_eq!(cardinality(true, (None, None, Some(2 * one))), 0);
+		assert_eq!(cardinality(true, (None, None, Some(2 * one - 1))), 2);
+
+		// Weights one to four under a bound of five: half of what they reach.
+		let pseudo_boolean = |limits: Limits| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(4);
+			prb.linear(lits[0] * 1 + lits[1] * 2 + lits[2] * 3 + lits[3] * 4)
+				.le(5)
+				.post()
+				.unwrap();
+			propagators(prb, EncodeLevel::PseudoBoolean, limits)
+		};
+		let gte = at_most_weighted_clauses(&[1, 2, 3, 4], 5, PseudoBooleanEncoding::Gte);
+		assert_eq!(pseudo_boolean((None, Some(50), None)), 0);
+		assert_eq!(pseudo_boolean((None, Some(49), None)), 1);
+		assert_eq!(pseudo_boolean((Some(3), None, None)), 1);
+		assert_eq!(pseudo_boolean((None, None, Some(gte))), 0);
+		assert_eq!(pseudo_boolean((None, None, Some(gte - 1))), 1);
+
+		// Not all of three is one clause at the clause level, and the limits
+		// do not reach it.
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(3);
+		prb.linear(sum_of(&lits)).le(2).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Clause)
+			.encode_max_terms(1)
+			.encode_max_ratio(0)
+			.encode_max_clauses(0)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().propagators, 0);
+		assert_eq!(slv.init_statistics().clauses, 1);
+	}
+
+	#[test]
+	fn test_encode_clause() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(2).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_clause_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.le(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    false, true, true
+    true, false, false
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_clause_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.le(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, true
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_not_exactly_k_of_two() {
+		// Each of the three bounds a two-literal disequality can take.
+		for (k, expected) in [
+			(
+				0,
+				expect![[r#"
+    false, true
+    true, false
+    true, true"#]],
+			),
+			(
+				1,
+				expect![[r#"
+    false, false
+    true, true"#]],
+			),
+			(
+				2,
+				expect![[r#"
+    false, false
+    false, true
+    true, false"#]],
+			),
+		] {
+			let mut prb = Model::default();
+			let a = prb.new_bool_decision();
+			let b = prb.new_bool_decision();
+			prb.linear(a * 1 + b * 1).ne(k).post().unwrap();
+			prb.expect_solutions_encoded(&[a, b], EncodeLevel::Clause, expected);
+		}
+	}
+
+	#[test]
+	fn test_encode_not_exactly_k_of_two_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.ne(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false
+    true, true, true"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_unsatisfiable_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 2 + b * 2)
+			.eq(3)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, true, false
+    true, false, false
+    true, true, false"#]],
+		);
 	}
 }

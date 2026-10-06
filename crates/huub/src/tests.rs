@@ -1,13 +1,14 @@
 use std::{
 	any::{Any, TypeId},
 	fmt::Debug,
-	num::NonZero,
+	num::{NonZero, NonZeroI32},
 };
 
 use expect_test::{Expect, expect};
 use itertools::Itertools;
 use pindakaas::{
-	propositional_logic::Formula, solver::propagation::Propagator as ExternalPropagator,
+	Lit as RawLit, propositional_logic::Formula,
+	solver::propagation::Propagator as ExternalPropagator,
 };
 use tracing_test::traced_test;
 
@@ -21,14 +22,15 @@ use crate::{
 	lower::{
 		AtMostOneEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap, PseudoBooleanEncoding,
 	},
-	model::{Model, deserialize::AnyView as ModelView},
+	model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp},
 	solver::{
 		AnyView as SolverView, IntLitMeaning, LiteralStrategy, Solver, Status, Valuation, Value,
 		branchers::{DecisionSelection, DomainSelection, IntBrancher},
 		decision::Decision,
 		solving_context::SolvingContext,
-		view::{View, boolean::BoolView},
+		view::{View, boolean::BoolView, integer::IntView},
 	},
+	views::LinearBoolView,
 };
 
 #[test]
@@ -620,4 +622,25 @@ impl Solver {
 	pub(crate) fn propagator_enqueued(&self, prop: u32) -> bool {
 		self.engine.borrow().state.propagator_queue.info[prop as usize].enqueued
 	}
+}
+
+/// The unit-weighted sum of `lits`, of which there is at least one.
+pub(crate) fn sum_of(lits: &[crate::model::view::View<bool>]) -> IntLinearExp {
+	lits[1..]
+		.iter()
+		.fold(IntLinearExp::from(lits[0] * 1), |acc, &l| acc + l * 1)
+}
+
+/// The number of literals in `soln` that hold.
+pub(crate) fn holding(soln: &[Value]) -> usize {
+	soln.iter().filter(|&v| *v == Value::Bool(true)).count()
+}
+
+/// A Boolean term with the given coefficient, over a distinct literal.
+pub(crate) fn lit(scale: IntVal, index: i32) -> View<IntVal> {
+	View(IntView::Bool(LinearBoolView::new(
+		NonZero::new(scale).unwrap(),
+		0,
+		Decision(RawLit::from_raw(NonZeroI32::new(index).unwrap())),
+	)))
 }

@@ -159,7 +159,16 @@ fn product(
 
 #[cfg(test)]
 mod tests {
-	use crate::constraints::int_linear::encode::amo::grid;
+	use expect_test::expect;
+	use itertools::Itertools;
+
+	use crate::{
+		constraints::int_linear::encode::{amo::grid, amo_clauses},
+		lower::{AtMostOneEncoding, EncodeLevel},
+		model::{Model, deserialize::AnyView as ModelView},
+		solver::{Solver, Value},
+		tests::{holding, sum_of},
+	};
 
 	/// The grid is as narrow as it can be while holding every literal, and it
 	/// is never a row taller than it needs to be.
@@ -179,5 +188,495 @@ mod tests {
 			);
 			assert!(rows <= cols && cols <= rows + 1, "n = {n}: {rows} x {cols}");
 		}
+	}
+
+	/// Every clause-level shape, at each of the three reifications, checked
+	/// against the solution set that the propagators produce for it.
+	///
+	/// The models are built so that `bool_shape` reaches the intended arm: the
+	/// terms are Boolean decisions with equal scales, so the bound counts
+	/// literals.
+	#[test]
+	fn test_encode_all_but_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(2).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_all_but_one_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, false
+    false, true, false, false
+    false, true, true, false
+    false, true, true, true
+    true, false, false, false
+    true, false, true, false
+    true, false, true, true
+    true, true, false, false
+    true, true, false, true
+    true, true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	/// The counts that the encodings are documented at, read back from the
+	/// statistics that lowering keeps: the ladder at `n + 1` decisions and
+	/// `4n` clauses, and the grid of `r` rows and `c` columns at `2(r + c) + 2`
+	/// and `2n + 5(r + c)`.
+	#[test]
+	fn test_encode_at_most_one_costs_as_documented() {
+		let costs = |n: usize, amo: AtMostOneEncoding| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(EncodeLevel::AtMostOne)
+				.encode_amo(amo)
+				.to_solver()
+				.unwrap();
+			let stats = slv.init_statistics();
+			(stats.auxiliary_decisions, stats.clauses)
+		};
+		assert_eq!(costs(3, AtMostOneEncoding::Ladder), (4, 12));
+		assert_eq!(costs(30, AtMostOneEncoding::Ladder), (31, 120));
+		// Three literals on a grid of two rows and two columns, which is the
+		// larger network at that width.
+		assert_eq!(costs(3, AtMostOneEncoding::Product), (10, 26));
+		// Thirty literals fill a grid of five rows and six columns.
+		assert_eq!(costs(30, AtMostOneEncoding::Product), (24, 115));
+	}
+
+	/// The price of the at-most-one family is the clause count that lowering
+	/// keeps, for both networks, both constraints, and every width up to one
+	/// past where the grid becomes the smaller network.
+	#[test]
+	fn test_encode_at_most_one_priced_exactly() {
+		for n in 3..=40 {
+			for amo in [AtMostOneEncoding::Ladder, AtMostOneEncoding::Product] {
+				for exactly in [false, true] {
+					let mut prb = Model::default();
+					let lits = prb.new_bool_decisions(n);
+					let builder = prb.linear(sum_of(&lits));
+					if exactly {
+						builder.eq(1).post().unwrap();
+					} else {
+						builder.le(1).post().unwrap();
+					}
+					let (slv, _): (Solver, _) = prb
+						.lower()
+						.encode(EncodeLevel::AtMostOne)
+						.encode_amo(amo)
+						.to_solver()
+						.unwrap();
+					assert_eq!(
+						slv.init_statistics().clauses,
+						amo_clauses(n, amo, exactly),
+						"n = {n}, {amo:?}, exactly = {exactly}"
+					);
+				}
+			}
+		}
+	}
+
+	/// The ladder costs auxiliary decisions, so the clause level must leave
+	/// the shape to its propagators.
+	#[test]
+	fn test_encode_at_most_one_falls_through_below_its_level() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).le(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.le(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// Thirty literals, so that the grid is the smaller network and no row or
+	/// column is a single literal; the solutions of a constraint that wide are
+	/// checked by their shape rather than written out.
+	#[test]
+	fn test_encode_at_most_one_product() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		prb.linear(sum_of(&lits)).le(1).post().unwrap();
+		prb.assert_solutions_encoded_by(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			31,
+			|soln| holding(soln) <= 1,
+		);
+	}
+
+	/// The grids too small for the product encoding to be the better bargain
+	/// still have to state the constraint: a single literal, a full square,
+	/// and a last row with one literal in it.
+	#[test]
+	fn test_encode_at_most_one_product_small() {
+		for n in 1..=5_usize {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).le(1).post().unwrap();
+			prb.assert_solutions_encoded_by(
+				&lits,
+				EncodeLevel::AtMostOne,
+				AtMostOneEncoding::Product,
+				n + 1,
+				|soln| holding(soln) <= 1,
+			);
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			prb.linear(sum_of(&lits)).eq(1).post().unwrap();
+			prb.assert_solutions_encoded_by(
+				&lits,
+				EncodeLevel::AtMostOne,
+				AtMostOneEncoding::Product,
+				n,
+				|soln| holding(soln) == 1,
+			);
+		}
+	}
+
+	/// A fully reified `AtMostOne` asks for the converse direction, which the
+	/// ladder does not state, so it must keep falling through to its
+	/// propagators.
+	#[test]
+	fn test_encode_at_most_one_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.le(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, true
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// Five literals leave three rungs to carry along, so the ladder is walked
+	/// rather than only entered and left.
+	#[test]
+	fn test_encode_at_most_one_wide() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1)
+			.le(1)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, true, false, false
+    false, true, false, false, false
+    true, false, false, false, false"#]],
+		);
+	}
+
+	/// A wider `ExactlyOne` costs an auxiliary decision, so it is not
+	/// a clause and must keep falling through to its propagators at that
+	/// level.
+	#[test]
+	fn test_encode_exactly_one_of_three_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_three_ladder() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_three_ladder_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	/// A fully reified `ExactlyOne` asks for the converse direction, which the
+	/// ladder does not state, so it must keep falling through to its
+	/// propagators. Were it encoded forward-only, the reification would be left
+	/// free to be false on a solution and this would gain solutions.
+	#[test]
+	fn test_encode_exactly_one_of_three_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.eq(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_two() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1).eq(1).post().unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, true
+    true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_of_two_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1)
+			.eq(1)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, r],
+			EncodeLevel::Clause,
+			expect![[r#"
+    false, false, false
+    false, true, true
+    true, false, true
+    true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_product() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		prb.linear(sum_of(&lits)).eq(1).post().unwrap();
+		prb.assert_solutions_encoded_by(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			30,
+			|soln| holding(soln) == 1,
+		);
+	}
+
+	/// Where the reification is false the encoding must constrain nothing, so
+	/// a second constraint keeps the solutions there few enough to enumerate:
+	/// all but at most one literal hold, which is itself the all-but-one shape
+	/// on a grid, and which no exactly-one solution satisfies.
+	#[test]
+	fn test_encode_exactly_one_product_half_reified() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		let r = prb.new_bool_decision();
+		prb.linear(sum_of(&lits))
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.linear(sum_of(&lits)).ge(29).post().unwrap();
+		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		vars.push(ModelView::from(r));
+		prb.assert_solutions_encoded_by(
+			&vars,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			31,
+			|soln| {
+				let (lits, r) = soln.split_at(30);
+				r[0] == Value::Bool(false) && holding(lits) >= 29
+			},
+		);
+	}
+
+	/// The reified clauses with the reification holding, which is the plain
+	/// encoding with one literal more in every clause.
+	#[test]
+	fn test_encode_exactly_one_product_half_reified_holding() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(30);
+		let r = prb.new_bool_decision();
+		prb.linear(sum_of(&lits))
+			.eq(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.linear(r * 1).ge(1).post().unwrap();
+		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		vars.push(ModelView::from(r));
+		prb.assert_solutions_encoded_by(
+			&vars,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Product,
+			30,
+			|soln| {
+				let (lits, r) = soln.split_at(30);
+				r[0] == Value::Bool(true) && holding(lits) == 1
+			},
+		);
 	}
 }

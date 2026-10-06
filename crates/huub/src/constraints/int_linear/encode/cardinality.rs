@@ -287,9 +287,17 @@ fn sorted(
 
 #[cfg(test)]
 mod tests {
+	use expect_test::expect;
 	use itertools::Itertools;
 
-	use crate::constraints::int_linear::encode::cardinality::decision_clauses;
+	use crate::{
+		IntVal,
+		constraints::int_linear::encode::{at_most_k_clauses, cardinality::decision_clauses},
+		lower::EncodeLevel,
+		model::{Model, deserialize::AnyView as ModelView},
+		solver::{Solver, Status},
+		tests::sum_of,
+	};
 
 	/// The comparators that [`counted`] writes for `n` literals and a bound of
 	/// `reach` values, counted over the same recursion the encoder takes and
@@ -379,5 +387,895 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// The price of a cardinality network is never below the clauses that
+	/// lowering states, under either comparator, and it is the count itself
+	/// where the literals fill their blocks and nothing folds out.
+	#[test]
+	fn test_encode_cardinality_priced_as_a_bound() {
+		let mut exact = 0;
+		for n in 4..=24 {
+			for k in 2..n - 1 {
+				for equality in [false, true] {
+					let mut prb = Model::default();
+					let lits = prb.new_bool_decisions(n);
+					let builder = prb.linear(sum_of(&lits));
+					let rhs = IntVal::try_from(k).unwrap();
+					if equality {
+						builder.eq(rhs).post().unwrap();
+					} else {
+						builder.le(rhs).post().unwrap();
+					}
+					let (slv, _): (Solver, _) = prb
+						.lower()
+						.encode(EncodeLevel::Cardinality)
+						.to_solver()
+						.unwrap();
+					let stated = slv.init_statistics().clauses;
+					let priced = at_most_k_clauses(n, k)
+						+ if equality {
+							at_most_k_clauses(n, n - k)
+						} else {
+							0
+						};
+					assert!(
+						priced >= stated,
+						"n = {n}, k = {k}, equality = {equality}: priced {priced} under {stated}"
+					);
+					exact += usize::from(priced == stated);
+				}
+			}
+		}
+		assert!(exact > 0, "the bound is never the count itself");
+	}
+
+	/// Every count into a decision that fits in a small enumeration, checked
+	/// against the propagators over the shapes of bound the encoding
+	/// distinguishes: one the literals cannot reach, one they exactly reach,
+	/// one past them, and one that can be negative.
+	///
+	/// The widths up to `n` leave the network one sorted block, and the narrow
+	/// bounds over more literals leave it several folded together by the
+	/// truncated merge, which is the only place a two-way reading could lose a
+	/// position.
+	#[test]
+	fn test_encode_bool_count_matches_propagators() {
+		let solutions = |n: usize, lo: IntVal, hi: IntVal, reified: bool, count: bool| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			let y = prb.new_int_decision(lo..=hi);
+			let sum = lits[2..]
+				.iter()
+				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+			vars.push(ModelView::from(y));
+			let posted = if reified {
+				let r = prb.new_bool_decision();
+				vars.push(ModelView::from(r));
+				prb.linear(sum).eq(y).implied_by(r).post()
+			} else {
+				prb.linear(sum).eq(y).post()
+			};
+			// A model the builder already refuses has no solutions to compare,
+			// and it refuses it before either level is reached.
+			if posted.is_err() {
+				return None;
+			}
+			let Ok((mut slv, map)): Result<(Solver, _), _> =
+				prb.lower().encode_count(count).to_solver()
+			else {
+				return None;
+			};
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			Some(solns)
+		};
+		// A half-reified constraint that does not hold leaves every literal
+		// free, so its enumeration is the whole cube and only the widths that
+		// stay small are asked for it.
+		let cases = (2..=8)
+			.flat_map(|n| {
+				let v = IntVal::try_from(n).unwrap();
+				[
+					(0, v),
+					(0, v + 3),
+					(-2, v + 2),
+					(0, 0),
+					(v, v),
+					(1, 2),
+					(2, v),
+					(-3, -1),
+					(v + 1, v + 4),
+				]
+				.map(|(lo, hi)| (n, lo, hi, true))
+			})
+			.chain(
+				[9_usize, 12, 17]
+					.into_iter()
+					.flat_map(|n| [(0, 2), (1, 2), (0, 3)].map(|(lo, hi)| (n, lo, hi, false))),
+			);
+		for (n, lo, hi, reify) in cases {
+			if lo > hi {
+				continue;
+			}
+			for reified in [false, true] {
+				if reified && !reify {
+					continue;
+				}
+				assert_eq!(
+					solutions(n, lo, hi, reified, false),
+					solutions(n, lo, hi, reified, true),
+					"n = {n}, y in {lo}..={hi}, reified = {reified}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn test_encode_cardinality_eq() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.eq(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, true, true
+    false, true, false, true
+    false, true, true, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_eq_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.eq(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, true, false
+    false, false, true, false, false
+    false, false, true, true, false
+    false, false, true, true, true
+    false, true, false, false, false
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
+		);
+	}
+
+	/// Six literals round the network up to eight, so the padding that the
+	/// comparators fold away is carried through a whole merge.
+	#[test]
+	fn test_encode_cardinality_eq_padded() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1)
+			.eq(3)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, true, true, true
+    false, false, true, false, true, true
+    false, false, true, true, false, true
+    false, false, true, true, true, false
+    false, true, false, false, true, true
+    false, true, false, true, false, true
+    false, true, false, true, true, false
+    false, true, true, false, false, true
+    false, true, true, false, true, false
+    false, true, true, true, false, false
+    true, false, false, false, true, true
+    true, false, false, true, false, true
+    true, false, false, true, true, false
+    true, false, true, false, false, true
+    true, false, true, false, true, false
+    true, false, true, true, false, false
+    true, true, false, false, false, true
+    true, true, false, false, true, false
+    true, true, false, true, false, false
+    true, true, true, false, false, false"#]],
+		);
+	}
+
+	/// The network costs auxiliary decisions, so a level below its own must
+	/// leave the shape to its propagators.
+	#[test]
+	fn test_encode_cardinality_falls_through_below_its_level() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::AtMostOne,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_le() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_le_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, false, true, true, true
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
+		);
+	}
+
+	/// Padding and a bound below the width at once, so that the outputs the
+	/// network drops and the ones a comparator folds a constant out of are both
+	/// in play.
+	#[test]
+	fn test_encode_cardinality_le_padded() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false, false
+    false, false, false, false, false, true
+    false, false, false, false, true, false
+    false, false, false, false, true, true
+    false, false, false, true, false, false
+    false, false, false, true, false, true
+    false, false, false, true, true, false
+    false, false, true, false, false, false
+    false, false, true, false, false, true
+    false, false, true, false, true, false
+    false, false, true, true, false, false
+    false, true, false, false, false, false
+    false, true, false, false, false, true
+    false, true, false, false, true, false
+    false, true, false, true, false, false
+    false, true, true, false, false, false
+    true, false, false, false, false, false
+    true, false, false, false, false, true
+    true, false, false, false, true, false
+    true, false, false, true, false, false
+    true, false, true, false, false, false
+    true, true, false, false, false, false"#]],
+		);
+	}
+
+	/// Nine literals bounded at two fill three blocks of the cardinality
+	/// network, so a merge is asked to take a run that an earlier merge already
+	/// cut short, which is where a wrong cut would compound rather than show up
+	/// once.
+	#[test]
+	fn test_encode_cardinality_le_three_blocks() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		let f = prb.new_bool_decision();
+		let g = prb.new_bool_decision();
+		let h = prb.new_bool_decision();
+		let i = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1 + f * 1 + g * 1 + h * 1 + i * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e, f, g, h, i],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false, false, false, false, false
+    false, false, false, false, false, false, false, false, true
+    false, false, false, false, false, false, false, true, false
+    false, false, false, false, false, false, false, true, true
+    false, false, false, false, false, false, true, false, false
+    false, false, false, false, false, false, true, false, true
+    false, false, false, false, false, false, true, true, false
+    false, false, false, false, false, true, false, false, false
+    false, false, false, false, false, true, false, false, true
+    false, false, false, false, false, true, false, true, false
+    false, false, false, false, false, true, true, false, false
+    false, false, false, false, true, false, false, false, false
+    false, false, false, false, true, false, false, false, true
+    false, false, false, false, true, false, false, true, false
+    false, false, false, false, true, false, true, false, false
+    false, false, false, false, true, true, false, false, false
+    false, false, false, true, false, false, false, false, false
+    false, false, false, true, false, false, false, false, true
+    false, false, false, true, false, false, false, true, false
+    false, false, false, true, false, false, true, false, false
+    false, false, false, true, false, true, false, false, false
+    false, false, false, true, true, false, false, false, false
+    false, false, true, false, false, false, false, false, false
+    false, false, true, false, false, false, false, false, true
+    false, false, true, false, false, false, false, true, false
+    false, false, true, false, false, false, true, false, false
+    false, false, true, false, false, true, false, false, false
+    false, false, true, false, true, false, false, false, false
+    false, false, true, true, false, false, false, false, false
+    false, true, false, false, false, false, false, false, false
+    false, true, false, false, false, false, false, false, true
+    false, true, false, false, false, false, false, true, false
+    false, true, false, false, false, false, true, false, false
+    false, true, false, false, false, true, false, false, false
+    false, true, false, false, true, false, false, false, false
+    false, true, false, true, false, false, false, false, false
+    false, true, true, false, false, false, false, false, false
+    true, false, false, false, false, false, false, false, false
+    true, false, false, false, false, false, false, false, true
+    true, false, false, false, false, false, false, true, false
+    true, false, false, false, false, false, true, false, false
+    true, false, false, false, false, true, false, false, false
+    true, false, false, false, true, false, false, false, false
+    true, false, false, true, false, false, false, false, false
+    true, false, true, false, false, false, false, false, false
+    true, true, false, false, false, false, false, false, false"#]],
+		);
+	}
+
+	/// A bound well below the width leaves the network asking for fewer outputs
+	/// than a half of it produces, which is the case that drops the rest.
+	#[test]
+	fn test_encode_cardinality_le_truncated() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let e = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 + e * 1)
+			.le(2)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, e],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, true, false, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, true, false, false
+    true, true, false, false, false"#]],
+		);
+	}
+
+	/// A fully reified cardinality constraint asks for the converse direction,
+	/// which the network does not state, so it must keep falling through to its
+	/// propagators.
+	#[test]
+	fn test_encode_cardinality_reified_falls_through() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1)
+			.le(2)
+			.reified_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded(
+			&[a, b, c, d, r],
+			EncodeLevel::Cardinality,
+			expect![[r#"
+    false, false, false, false, true
+    false, false, false, true, true
+    false, false, true, false, true
+    false, false, true, true, true
+    false, true, false, false, true
+    false, true, false, true, true
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, true
+    true, false, false, true, true
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]],
+		);
+	}
+
+	/// The budget is spent over a whole lowering rather than held against one
+	/// constraint, so the counts a model states after it runs out are the ones
+	/// left to their propagators.
+	///
+	/// Each encoded count takes away the two bounds propagators that an
+	/// unreified equality posts, which is what says how many of the three
+	/// counts the budget reached. The solutions are the same however many that
+	/// is, since the propagators state what the network would have.
+	#[test]
+	fn test_encode_count_budget_is_cumulative() {
+		const COUNTS: usize = 3;
+		const WIDTH: usize = 3;
+
+		let one = decision_clauses(WIDTH, WIDTH, true);
+
+		let lower = |budget: usize| {
+			let mut prb = Model::default();
+			let mut vars = Vec::new();
+			for _ in 0..COUNTS {
+				let lits = prb.new_bool_decisions(WIDTH);
+				let y = prb.new_int_decision(0..=IntVal::try_from(WIDTH).unwrap());
+				let sum = lits[2..]
+					.iter()
+					.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+				prb.linear(sum).eq(y).post().unwrap();
+				vars.extend(lits.iter().map(|&l| ModelView::from(l)));
+				vars.push(ModelView::from(y));
+			}
+			let (mut slv, map): (Solver, _) = prb
+				.lower()
+				.encode_count(true)
+				.count_budget(budget)
+				.to_solver()
+				.unwrap();
+			let propagators = slv.init_statistics().propagators;
+			let vars = vars
+				.into_iter()
+				.map(|v| map.get_any(&mut slv, v))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			(propagators, solns)
+		};
+
+		// A budget below the price of one count reaches none of them, and is
+		// the propagator count the others are read against.
+		let (unencoded, expected) = lower(one - 1);
+		for encoded in 1..=COUNTS {
+			let (propagators, solns) = lower(encoded * one);
+			assert_eq!(
+				unencoded - 2 * encoded,
+				propagators,
+				"a budget of {} clauses should reach {encoded} of the {COUNTS} counts",
+				encoded * one
+			);
+			assert_eq!(expected, solns, "encoded = {encoded}");
+		}
+	}
+
+	/// The count channelled onto a decision that ranges exactly as far as the
+	/// count does, which is the shape as the census finds it most often.
+	#[test]
+	fn test_encode_count_eq_exact() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let y = prb.new_int_decision(0..=3);
+		prb.linear(a * 1 + b * 1 + c * 1 - y).eq(0).post().unwrap();
+		prb.expect_solutions_count_encoded(
+			&[
+				ModelView::from(a),
+				ModelView::from(b),
+				ModelView::from(c),
+				ModelView::from(y),
+			],
+			expect![[r#"
+    false, false, false, 0
+    false, false, true, 1
+    false, true, false, 1
+    false, true, true, 2
+    true, false, false, 1
+    true, false, true, 2
+    true, true, false, 2
+    true, true, true, 3"#]],
+		);
+	}
+
+	/// Half reification leaves the whole channelling conditional, so a false
+	/// reification constrains neither the count nor the decision.
+	#[test]
+	fn test_encode_count_eq_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let y = prb.new_int_decision(0..=1);
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 - y)
+			.eq(0)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_count_encoded(
+			&[
+				ModelView::from(a),
+				ModelView::from(b),
+				ModelView::from(y),
+				ModelView::from(r),
+			],
+			expect![[r#"
+    false, false, 0, false
+    false, false, 0, true
+    false, false, 1, false
+    false, true, 0, false
+    false, true, 1, false
+    false, true, 1, true
+    true, false, 0, false
+    true, false, 1, false
+    true, false, 1, true
+    true, true, 0, false
+    true, true, 1, false"#]],
+		);
+	}
+
+	/// A decision narrower than the count, which is what lets the network stop
+	/// short: only the values `y` can take need an output to stand beside.
+	#[test]
+	fn test_encode_count_eq_narrow() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let d = prb.new_bool_decision();
+		let y = prb.new_int_decision(1..=2);
+		prb.linear(a * 1 + b * 1 + c * 1 + d * 1 - y)
+			.eq(0)
+			.post()
+			.unwrap();
+		prb.expect_solutions_count_encoded(
+			&[
+				ModelView::from(a),
+				ModelView::from(b),
+				ModelView::from(c),
+				ModelView::from(d),
+				ModelView::from(y),
+			],
+			expect![[r#"
+    false, false, false, true, 1
+    false, false, true, false, 1
+    false, false, true, true, 2
+    false, true, false, false, 1
+    false, true, false, true, 2
+    false, true, true, false, 2
+    true, false, false, false, 1
+    true, false, false, true, 2
+    true, false, true, false, 2
+    true, true, false, false, 2"#]],
+		);
+	}
+
+	/// A decision scaled past the step the count takes, which no order literal
+	/// can follow, so the shape is recognised and left to the propagators.
+	#[test]
+	fn test_encode_count_eq_scaled() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let y = prb.new_int_decision(0..=2);
+		prb.linear(a * 1 + b * 1 + c * 1 - y * 2)
+			.eq(0)
+			.post()
+			.unwrap();
+		prb.expect_solutions_count_encoded(
+			&[
+				ModelView::from(a),
+				ModelView::from(b),
+				ModelView::from(c),
+				ModelView::from(y),
+			],
+			expect![[r#"
+    false, false, false, 0
+    false, true, true, 1
+    true, false, true, 1
+    true, true, false, 1"#]],
+		);
+	}
+
+	/// The count against a decision it is offset from, and under `<=` rather
+	/// than `=`, which states one of the two networks rather than both.
+	#[test]
+	fn test_encode_count_le_offset() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let y = prb.new_int_decision(0..=2);
+		prb.linear(a * 1 + b * 1 + c * 1 - y).le(1).post().unwrap();
+		prb.expect_solutions_count_encoded(
+			&[
+				ModelView::from(a),
+				ModelView::from(b),
+				ModelView::from(c),
+				ModelView::from(y),
+			],
+			expect![[r#"
+    false, false, false, 0
+    false, false, false, 1
+    false, false, false, 2
+    false, false, true, 0
+    false, false, true, 1
+    false, false, true, 2
+    false, true, false, 0
+    false, true, false, 1
+    false, true, false, 2
+    false, true, true, 1
+    false, true, true, 2
+    true, false, false, 0
+    true, false, false, 1
+    true, false, false, 2
+    true, false, true, 1
+    true, false, true, 2
+    true, true, false, 1
+    true, true, false, 2
+    true, true, true, 2"#]],
+		);
+	}
+
+	/// The channelling held to the propagators over every shape it recognises
+	/// within a small range, rather than only the five written out beside this.
+	///
+	/// Two to four literals, decisions of every width and offset the range
+	/// admits, coefficients on either side of the step the count takes, and
+	/// both comparators. Each model is solved twice and the two solution sets
+	/// must agree, which is the same check `expect_solutions_encoded` makes and
+	/// the only one that reaches a combination nobody thought to write down.
+	#[test]
+	fn test_encode_count_matches_propagators() {
+		let solutions = |scale: IntVal,
+		                 lo: IntVal,
+		                 hi: IntVal,
+		                 n: usize,
+		                 rhs: IntVal,
+		                 equality: bool,
+		                 count: bool| {
+			let mut prb = Model::default();
+			let bools = (0..n).map(|_| prb.new_bool_decision()).collect_vec();
+			let y = prb.new_int_decision(lo..=hi);
+			let mut sum = bools[0] * 1 + y * scale;
+			for &b in &bools[1..] {
+				sum += b * 1;
+			}
+			let builder = prb.linear(sum);
+			// A right-hand side the terms cannot reach is refused at posting,
+			// and there is no encoding to compare on a model that never lowers.
+			if if equality {
+				builder.eq(rhs).post()
+			} else {
+				builder.le(rhs).post()
+			}
+			.is_err()
+			{
+				return None;
+			}
+			let vars = bools
+				.into_iter()
+				.map(ModelView::from)
+				.chain([ModelView::from(y)])
+				.collect_vec();
+			let (mut slv, map): (Solver, _) = prb.lower().encode_count(count).to_solver().ok()?;
+			let vars = vars
+				.iter()
+				.map(|v| map.get_any(&mut slv, v.clone()))
+				.collect_vec();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			Some(solns)
+		};
+		for n in 2..=4 {
+			for scale in [-2, -1, 1, 2] {
+				for lo in -2..=1 {
+					for width in 0..=3 {
+						for rhs in -2..=4 {
+							for equality in [true, false] {
+								let hi = lo + width;
+								assert_eq!(
+									solutions(scale, lo, hi, n, rhs, equality, false),
+									solutions(scale, lo, hi, n, rhs, equality, true),
+									"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
+								);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// The count into a decision is its own switch: no level of the ladder
+	/// encodes it, and the switch encodes it at every level.
+	///
+	/// The solutions are the same either way, so the propagator count is what
+	/// separates the two: the arm replaces the pair of bounds propagators that
+	/// an unreified equality posts.
+	#[test]
+	fn test_encode_count_is_its_own_switch() {
+		let propagators = |level: EncodeLevel, count: bool| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(4);
+			let y = prb.new_int_decision(0..=4);
+			let sum = lits[2..]
+				.iter()
+				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+			prb.linear(sum).eq(y).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode(level)
+				.encode_count(count)
+				.to_solver()
+				.unwrap();
+			slv.init_statistics().propagators
+		};
+		let left = propagators(EncodeLevel::None, false);
+		assert_eq!(
+			left,
+			propagators(EncodeLevel::PseudoBoolean, false),
+			"no level of the ladder should touch the count"
+		);
+		assert_eq!(
+			left - 2,
+			propagators(EncodeLevel::None, true),
+			"the switch should take away the two propagators of an unreified equality"
+		);
+		assert_eq!(left - 2, propagators(EncodeLevel::PseudoBoolean, true));
 	}
 }

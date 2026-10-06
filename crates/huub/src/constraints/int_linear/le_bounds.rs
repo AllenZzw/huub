@@ -21,12 +21,17 @@ use crate::{
 	},
 	constraints::{
 		BoolSolverActions, IntSolverActions, Propagator,
-		int_linear::{DoubleIntVal, saturate},
+		int_linear::{
+			DoubleIntVal, LinearScheduling,
+			le_slack::{IntLinearLessEqImpSlack, IntLinearLessEqSlack},
+			saturate,
+		},
 	},
 	helpers::{
 		overflow::{OverflowMode, OverflowPossible},
 		true_type::True,
 	},
+	lower::LoweringContext,
 	solver::{self, BoolView, Decision, IntLitMeaning, queue::PriorityLevel},
 };
 
@@ -276,6 +281,36 @@ impl IntLinearLessEqImpBounds<OverflowPossible, solver::View<IntVal>, Decision<b
 		};
 		let prop = Self::build(solver, vars, max, reification);
 		solver.add_propagator(Box::new(prop));
+	}
+}
+
+/// Post the bounds consistent propagator for `terms <= rhs` selected by
+/// `scheduling`, half-reified by `r` when one is given.
+pub(crate) fn post_less_eq(
+	slv: &mut LoweringContext<'_>,
+	terms: Vec<solver::View<IntVal>>,
+	rhs: impl Into<DoubleIntVal>,
+	r: Option<solver::View<bool>>,
+	scheduling: LinearScheduling,
+) {
+	let rhs = rhs.into();
+	match (scheduling, r) {
+		(LinearScheduling::Eager, None) => IntLinearLessEqBounds::post(slv, terms, rhs),
+		(LinearScheduling::Slack, None) => {
+			IntLinearLessEqSlack::<_, _, false>::post(slv, terms, rhs);
+		}
+		(LinearScheduling::SlackEntailment, None) => {
+			IntLinearLessEqSlack::<_, _, true>::post(slv, terms, rhs);
+		}
+		(LinearScheduling::Eager, Some(r)) => {
+			IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
+		}
+		(LinearScheduling::Slack, Some(r)) => {
+			IntLinearLessEqImpSlack::<_, _, Decision<bool>, false>::post(slv, terms, rhs, r);
+		}
+		(LinearScheduling::SlackEntailment, Some(r)) => {
+			IntLinearLessEqImpSlack::<_, _, Decision<bool>, true>::post(slv, terms, rhs, r);
+		}
 	}
 }
 
