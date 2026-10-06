@@ -112,8 +112,8 @@ pub enum CollectTerms {
 /// [`Ord`] agrees with that order — a shape belonging to level `L` is encoded
 /// exactly when the selected level is at least `L`.
 ///
-/// Every level past [`EncodeLevel::Degenerate`] is read under the per-row
-/// limits of the lowering ([`Lowerer::encode_max_terms`],
+/// Every level past [`EncodeLevel::Clause`] is read under the per-row limits
+/// of the lowering ([`Lowerer::encode_max_terms`],
 /// [`Lowerer::encode_max_ratio`], and [`Lowerer::encode_max_clauses`]), which
 /// leave a constraint the level would encode to its propagators when it is
 /// too wide, too dense, or too expensive. The count of literals into a
@@ -128,9 +128,9 @@ pub enum EncodeLevel {
 	/// one solution, which state a conjunction of equality literals rather than
 	/// a sum.
 	UniqueTwoTerm,
-	/// Additionally encode the shapes that are degenerate, in the sense that
-	/// they need no auxiliary variables and admit no choice of encoding.
-	Degenerate,
+	/// Additionally encode the shapes that are clauses already: those that
+	/// need no auxiliary decision and admit no choice of encoding.
+	Clause,
 	/// Additionally encode the at-most-one family, with the encoding that an
 	/// [`AtMostOneEncoding`] selects.
 	AtMostOne,

@@ -507,7 +507,7 @@ fn bool_weights(
 /// force it with.
 ///
 /// [`None`] where a bound below one leaves every literal forced, which the
-/// degenerate shapes state without a network and this one has no output for.
+/// clause-level shapes state without a network and this one has no output for.
 fn count_reading(
 	n: usize,
 	lo: DoubleIntVal,
@@ -856,7 +856,7 @@ fn lower_normalized(
 			}
 		}
 	} else if let Some((shape, k)) = bool_shape(comparator, rhs, &terms) {
-		let encoding = slv.encode_level() >= EncodeLevel::Degenerate;
+		let encoding = slv.encode_level() >= EncodeLevel::Clause;
 		let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
 		let amo = slv.encode_amo();
 		let reif = encode::Reified::new(r, full_reif);
@@ -2273,7 +2273,7 @@ mod tests {
 		}
 	}
 
-	/// Every degenerate shape, at each of the three reifications, checked
+	/// Every clause-level shape, at each of the three reifications, checked
 	/// against the solution set that the propagators produce for it.
 	///
 	/// The models are built so that `bool_shape` reaches the intended arm: the
@@ -2335,7 +2335,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1 + c * 1).eq(0).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, c],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false"#]],
 		);
@@ -2354,7 +2354,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, true
     false, true, false
@@ -2372,7 +2372,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1 + c * 1).eq(3).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, c],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     true, true, true"#]],
 		);
@@ -2391,7 +2391,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, true, false
@@ -2596,7 +2596,7 @@ mod tests {
 								continue;
 							};
 							// Only the weighted shape is priced; a bound the
-							// weights make trivial or degenerate is a clause.
+							// weights make trivial or a clause is not priced.
 							if slv.init_statistics().auxiliary_decisions == 0 {
 								continue;
 							}
@@ -2705,7 +2705,7 @@ mod tests {
 		prb.linear(sum_of(&lits)).le(2).post().unwrap();
 		let (slv, _): (Solver, _) = prb
 			.lower()
-			.encode(EncodeLevel::Degenerate)
+			.encode(EncodeLevel::Clause)
 			.encode_max_terms(1)
 			.encode_max_ratio(0)
 			.encode_max_clauses(0)
@@ -2715,7 +2715,7 @@ mod tests {
 		assert_eq!(slv.init_statistics().clauses, 1);
 	}
 
-	/// The ladder costs auxiliary decisions, so the degenerate level must leave
+	/// The ladder costs auxiliary decisions, so the clause level must leave
 	/// the shape to its propagators.
 	#[test]
 	fn test_encode_at_most_one_falls_through_below_its_level() {
@@ -2726,7 +2726,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1 + c * 1).le(1).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, c],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, false, true
@@ -3602,7 +3602,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1 + c * 1).le(2).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, c],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, false, true
@@ -3627,7 +3627,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, false, true
@@ -3652,7 +3652,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, true
     false, true, true
@@ -4010,7 +4010,7 @@ mod tests {
 	}
 
 	/// A wider `ExactlyOne` costs an auxiliary decision, so it is not
-	/// degenerate and must keep falling through to its propagators at that
+	/// a clause and must keep falling through to its propagators at that
 	/// level.
 	#[test]
 	fn test_encode_exactly_one_of_three_falls_through() {
@@ -4021,7 +4021,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1 + c * 1).eq(1).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, c],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, true
     false, true, false
@@ -4115,7 +4115,7 @@ mod tests {
 		prb.linear(a * 1 + b * 1).eq(1).post().unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, true
     true, false"#]],
@@ -4135,7 +4135,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, true, true
@@ -4243,7 +4243,7 @@ mod tests {
 			let a = prb.new_bool_decision();
 			let b = prb.new_bool_decision();
 			prb.linear(a * 1 + b * 1).ne(k).post().unwrap();
-			prb.expect_solutions_encoded(&[a, b], EncodeLevel::Degenerate, expected);
+			prb.expect_solutions_encoded(&[a, b], EncodeLevel::Clause, expected);
 		}
 	}
 
@@ -4260,7 +4260,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, true
     false, true, false
@@ -4294,10 +4294,10 @@ mod tests {
 			let stats = slv.init_statistics();
 			(stats.auxiliary_decisions, stats.clauses)
 		};
-		// The totalizer carries a decision per reachable sum up to a hundred and
-		// one at every node near the root, and a node's clauses are the product
-		// of its children's. The modulus is eleven, so a node carries at most
-		// ten quotients and eleven remainders instead.
+		// The totalizer carries a decision per reachable sum up to a hundred
+		// and one at every node near the root, and a node's clauses are the
+		// product of its children's. The modulus is eleven, so a node carries
+		// at most ten quotients and eleven remainders instead.
 		assert_eq!(costs(PseudoBooleanEncoding::Gte), (445, 11_224));
 		assert_eq!(costs(PseudoBooleanEncoding::Gmto), (181, 952));
 	}
@@ -4729,7 +4729,7 @@ mod tests {
 			.unwrap();
 		prb.expect_solutions_encoded(
 			&[a, b, r],
-			EncodeLevel::Degenerate,
+			EncodeLevel::Clause,
 			expect![[r#"
     false, false, false
     false, true, false

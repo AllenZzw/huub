@@ -470,7 +470,7 @@ impl From<CliEncodeLevel> for EncodeLevel {
 		match value {
 			CliEncodeLevel::None => EncodeLevel::None,
 			CliEncodeLevel::UniqueTwoTerm => EncodeLevel::UniqueTwoTerm,
-			CliEncodeLevel::Degenerate => EncodeLevel::Degenerate,
+			CliEncodeLevel::Clause => EncodeLevel::Clause,
 			CliEncodeLevel::AtMostOne => EncodeLevel::AtMostOne,
 			CliEncodeLevel::Cardinality => EncodeLevel::Cardinality,
 			CliEncodeLevel::PseudoBoolean => EncodeLevel::PseudoBoolean,

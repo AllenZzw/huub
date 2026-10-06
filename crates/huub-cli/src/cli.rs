@@ -324,9 +324,9 @@ pub(crate) enum CliEncodeLevel {
 	/// Additionally encode the two-term constraints whose domains admit at most
 	/// one solution.
 	UniqueTwoTerm,
-	/// Additionally encode the shapes that need no auxiliary variables and
-	/// admit no choice of encoding.
-	Degenerate,
+	/// Additionally encode the shapes that are clauses already, needing no
+	/// auxiliary decision and admitting no choice of encoding.
+	Clause,
 	/// Additionally encode the at-most-one family, with the encoding that
 	/// `--encode-amo` selects.
 	AtMostOne,
