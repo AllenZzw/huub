@@ -7,10 +7,10 @@
 //! and every constraint reaches the same propagator it would otherwise. The
 //! census is written only when `HUUB_CENSUS_CSV` names a file.
 //!
-//! The classification itself lives in
-//! [`IntLinear::to_solver`](crate::constraints::int_linear::IntLinear), because
-//! the shapes it names are the ones an encoding would be chosen against. This
-//! module only names the columns and writes the file.
+//! The classification itself lives in `classify` in the `shape` submodule,
+//! because the shapes it names are the ones an encoding is chosen against, and
+//! `lower_normalized` there records each row once, under the one shape it
+//! took. This module only names the columns and writes the file.
 //!
 //! Besides the arm, each row describes the terms two more ways that a rewrite
 //! would be chosen against: the groups of Boolean terms that share a
@@ -19,8 +19,8 @@
 //! flattening of a multi-dimensional array lookup produces.
 //!
 //! Instrumentation; delete this module together with its call sites in
-//! [`IntLinear::to_solver`](crate::constraints::int_linear::IntLinear) and
-//! [`Lowerer`](crate::lower::Lowerer).
+//! [`IntLinear::to_solver`](crate::constraints::int_linear::IntLinear), the
+//! `shape` submodule, and [`Lowerer`](crate::lower::Lowerer).
 
 use std::{
 	cell::Cell,

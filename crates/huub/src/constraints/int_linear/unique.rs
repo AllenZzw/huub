@@ -4,24 +4,25 @@
 //!
 //! [`unique_two_term_solution`] recognises the row from the coefficients and
 //! the bounds, with Bezout's identity deciding whether a right-hand side is
-//! reachable at all, and [`IntEq`] is the model constraint that a two-term
+//! reachable at all, [`encode_unique`] states it as clauses over the two
+//! equality literals, and [`IntEq`] is the model constraint that a two-term
 //! equality simplifies to when it aliases one decision to another.
 
 use crate::{
 	DeepClone, IntVal,
 	actions::{
-		InitActions, IntInitActions, IntInspectionActions, IntPropCond, IntPropagationActions,
-		ReasonActions, ReasoningEngine, SimplificationActions,
+		InitActions, IntDecisionActions, IntInitActions, IntInspectionActions, IntPropCond,
+		IntPropagationActions, ReasonActions, ReasoningEngine, SimplificationActions,
 	},
 	constraints::{
-		BoolModelActions, Constraint, IntModelActions, IntSolverActions, Propagator,
+		BoolModelActions, Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator,
 		SimplificationStatus,
 		int_linear::{DoubleIntVal, IntLinear, LinComparator, TermPart, gcd, term_part},
 	},
 	helpers::overflow::OverflowPossible,
-	lower::{LoweringContext, LoweringError},
+	lower::{EncodeLevel, LoweringContext, LoweringError},
 	model, solver,
-	solver::queue::PriorityLevel,
+	solver::{IntLitMeaning, queue::PriorityLevel},
 };
 
 /// The solutions of a two-term linear equality whose terms' domains admit at
@@ -125,6 +126,69 @@ fn unique_assignment(p0: TermPart, p1: TermPart, rhs: DoubleIntVal) -> Option<Un
 	} else {
 		[n, w]
 	}))
+}
+
+/// State a two-term row whose domains admit at most one solution as clauses
+/// over its two equality literals, and report whether it was stated.
+///
+/// The domains admit at most one solution, so the constraint states a
+/// conjunction of two equality literals rather than a sum, and a handful of
+/// clauses says all of it. The literals are only asked for once the level
+/// admits this shape, because asking for one creates it in the solver; below
+/// [`EncodeLevel::UniqueTwoTerm`] the row is left to the propagators.
+pub(crate) fn encode_unique(
+	slv: &mut LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	comparator: LinComparator,
+	solution: UniqueSolution,
+	r: Option<solver::View<bool>>,
+	full_reif: bool,
+) -> Result<bool, LoweringError> {
+	if slv.encode_level() < EncodeLevel::UniqueTwoTerm {
+		return Ok(false);
+	}
+	let assignment = match solution {
+		UniqueSolution::Assignment(vals) => Some([
+			terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
+			terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
+		]),
+		UniqueSolution::Unsatisfiable => None,
+	};
+	if comparator == LinComparator::Equal {
+		match (assignment, r) {
+			(Some([e0, e1]), None) => {
+				slv.add_clause([e0])?;
+				slv.add_clause([e1])?;
+			}
+			(Some([e0, e1]), Some(r)) => {
+				slv.add_clause([!r, e0])?;
+				slv.add_clause([!r, e1])?;
+				if full_reif {
+					slv.add_clause([!e0, !e1, r])?;
+				}
+			}
+			(None, None) => return Err(slv.declare_conflict(NO_REASON).into()),
+			(None, Some(r)) => slv.add_clause([!r])?,
+		}
+	} else {
+		match (assignment, r) {
+			(Some([e0, e1]), None) => slv.add_clause([!e0, !e1])?,
+			(Some([e0, e1]), Some(r)) => {
+				slv.add_clause([!r, !e0, !e1])?;
+				if full_reif {
+					slv.add_clause([r, e0])?;
+					slv.add_clause([r, e1])?;
+				}
+			}
+			(None, None) => {}
+			(None, Some(r)) => {
+				if full_reif {
+					slv.add_clause([r])?;
+				}
+			}
+		}
+	}
+	Ok(true)
 }
 
 /// Whether the domains of a two-term constraint admit at most one assignment

@@ -46,7 +46,7 @@ use crate::{
 		BoolSolverActions, IntSolverActions, NO_REASON, Propagator,
 		int_linear::{DoubleIntVal, LinComparator, TermPart, census, term_part},
 	},
-	lower::{LoweringContext, LoweringError},
+	lower::{InjectivePropagation, LoweringContext, LoweringError},
 	solver::{self, IntLitMeaning, queue::PriorityLevel, view::integer::IntView},
 };
 
@@ -809,6 +809,33 @@ pub(crate) fn injective_ternary(
 		term_part(slv, t2)?,
 	];
 	injective_parts(parts, comparator)
+}
+
+/// Give an injective ternary row to the treatment the lowering asks for, and
+/// report whether it took the row.
+///
+/// Only a plain row is taken. A reified one, and a row the treatment refuses,
+/// is left to the bounds propagators like every other three-term row.
+pub(crate) fn lower_injective(
+	slv: &mut LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	roles: InjectiveRoles,
+	rhs: DoubleIntVal,
+	r: Option<solver::View<bool>>,
+) -> Result<bool, LoweringError> {
+	if r.is_some() {
+		return Ok(false);
+	}
+	Ok(match slv.injective() {
+		InjectivePropagation::Bounds => false,
+		InjectivePropagation::TernaryBounds => {
+			IntLinearInjectiveBounds::post_terms(slv, terms, roles, rhs)
+		}
+		InjectivePropagation::Domain => {
+			IntLinearInjectiveDomain::post_terms(slv, terms, roles, rhs)
+		}
+		InjectivePropagation::Clauses => encode_injective(slv, terms, roles, rhs)?,
+	})
 }
 
 #[cfg(test)]

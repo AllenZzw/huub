@@ -551,9 +551,9 @@ where
 		});
 		let full_reif = matches!(self.reif, Some(ReifiedBy(_)));
 
-		// Fold the term offsets into the right-hand side value and divide out
-		// any common divisor that view extraction introduced, before anything
-		// inspects the coefficients.
+		// Simplification by folding the term offsets into the right-hand side
+		// value and dividing out the common divisor that view extraction
+		// introduced.
 		let (terms, rhs) = match self.normalize(slv, terms) {
 			Normalization::Normalized(terms, rhs) => (terms, rhs),
 			Normalization::Inconsistent => {
@@ -572,43 +572,53 @@ where
 
 		let rhs: DoubleIntVal = rhs.into();
 		let scheduling = self.scheduling.unwrap_or(slv.linear_scheduling());
-		let (terms, rhs, origin) = match slv.collect_terms() {
-			CollectTerms::Off => (terms, rhs, "model"),
-			rule @ (CollectTerms::EqualBool | CollectTerms::EqualAll) => {
-				let collected = match rule {
-					CollectTerms::EqualBool => {
-						collect::equal_bool(slv, terms, rhs, slv.collect_min())
-					}
-					_ => collect::equal_all(slv, terms, rhs, slv.collect_min()),
-				};
-				// The definitional sums are lowered first and unconditionally:
-				// they define the sum decisions and always hold, whatever the
-				// residual constraint is conditional on.
-				census::with_origin("definition", || {
-					for definition in &collected.definitions {
-						lower_normalized(
-							slv,
-							definition.terms(),
-							LinComparator::Equal,
-							0,
-							None,
-							false,
-							scheduling,
-						)?;
-					}
-					Ok::<_, LoweringError>(())
-				})?;
-				let origin = if collected.definitions.is_empty() {
-					"model"
-				} else {
-					"residual"
-				};
-				(collected.terms, collected.rhs, origin)
-			}
-		};
-		census::with_origin(origin, || {
-			lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, scheduling)
-		})
+		let collect_policy = slv.collect_terms();
+		if collect_policy == CollectTerms::Off {
+			// Lower the constraint as it is, without collecting terms into
+			// sums.
+			census::with_origin("model", || {
+				lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, scheduling)
+			})
+		} else {
+			// Collect the terms that share a coefficient into sum decisions.
+			let collected = match collect_policy {
+				CollectTerms::EqualBool => collect::equal_bool(slv, terms, rhs, slv.collect_min()),
+				CollectTerms::EqualAll => collect::equal_all(slv, terms, rhs, slv.collect_min()),
+				CollectTerms::Off => {
+					unreachable!("the rule that collects nothing was handled above")
+				}
+			};
+			census::with_origin("definition", || {
+				for definition in &collected.definitions {
+					lower_normalized(
+						slv,
+						definition.terms(),
+						LinComparator::Equal,
+						0,
+						None,
+						false,
+						scheduling,
+					)?;
+				}
+				Ok::<_, LoweringError>(())
+			})?;
+			let origin = if collected.definitions.is_empty() {
+				"model"
+			} else {
+				"residual"
+			};
+			census::with_origin(origin, || {
+				lower_normalized(
+					slv,
+					collected.terms,
+					self.comparator,
+					collected.rhs,
+					r,
+					full_reif,
+					scheduling,
+				)
+			})
+		}
 	}
 }
 

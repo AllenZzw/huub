@@ -1,8 +1,10 @@
 //! Clausal encodings for the shapes that [`bool_shape`] recognises.
 //!
 //! Each encoder writes the clauses that state its shape and nothing else, so
-//! that the caller can choose, per shape, between encoding the constraint and
-//! leaving it to a propagator.
+//! that the choice between encoding the constraint and leaving it to a
+//! propagator can be made per shape: [`encode_bool_shape`] makes it for the
+//! all-Boolean shapes against the level and the per-row limits, and
+//! [`encode_bool_count`] for the count of literals into a decision.
 //!
 //! This module holds what every family shares: the two reification types, the
 //! comparator, and the encoders that need no auxiliary decision. The
@@ -16,6 +18,8 @@ mod amo;
 mod cardinality;
 mod pb;
 
+use std::iter;
+
 use itertools::Itertools;
 
 pub(crate) use self::{
@@ -28,9 +32,9 @@ pub(crate) use self::{
 use crate::{
 	IntVal,
 	actions::{IntDecisionActions, IntInspectionActions},
-	constraints::int_linear::DoubleIntVal,
-	lower::{LoweringContext, LoweringError},
-	solver::{self, BoolView, IntLitMeaning},
+	constraints::int_linear::{DoubleIntVal, LinComparator, shape::BoolShape},
+	lower::{AtMostOneEncoding, EncodeLevel, LoweringContext, LoweringError},
+	solver::{self, BoolView, IntLitMeaning, view::integer::IntView},
 };
 
 /// A reification that asks only that a constraint follows from it.
@@ -61,6 +65,49 @@ pub(crate) enum Reified {
 	Implied(solver::View<bool>),
 	/// The constraint holds unconditionally.
 	Plain,
+}
+
+/// The literals of an all-Boolean constraint, in the order of its terms.
+///
+/// Only the shape's own literal is taken, because the scale and the offset that
+/// [`bool_shape`] divided and folded away are what leave a shape stated in
+/// terms of the literals alone.
+///
+/// [`bool_shape`]: crate::constraints::int_linear::shape::bool_shape
+fn bool_lits(terms: &[solver::View<IntVal>]) -> Vec<solver::View<bool>> {
+	terms
+		.iter()
+		.map(|v| match v.0 {
+			IntView::Bool(bv) => bv.var.into(),
+			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
+		})
+		.collect()
+}
+
+/// The weighted literals of an all-Boolean constraint, in the order of its
+/// terms, and `rhs` with their offsets folded into it.
+///
+/// A weighted shape is the one case [`bool_shape`] classifies without naming a
+/// bound, because no count names one, so the weights and the fold of the
+/// offsets that it performed have to be taken from the terms again here.
+///
+/// [`bool_shape`]: crate::constraints::int_linear::shape::bool_shape
+fn bool_weights(
+	terms: &[solver::View<IntVal>],
+	rhs: DoubleIntVal,
+) -> (Vec<(solver::View<bool>, DoubleIntVal)>, DoubleIntVal) {
+	let mut offset = 0;
+	let weighted = terms
+		.iter()
+		.map(|v| match v.0 {
+			IntView::Bool(bv) => {
+				offset += DoubleIntVal::from(bv.offset);
+				(bv.var.into(), DoubleIntVal::from(bv.scale.get()))
+			}
+			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
+		})
+		.collect();
+	(weighted, rhs - offset)
 }
 
 /// The greater and the lesser of two literals, as a pair of decisions that the
@@ -136,6 +183,18 @@ pub(crate) fn disjunction(
 		}
 	}
 	Ok(())
+}
+
+/// Whether the per-row limits admit encoding an at-most-one or exactly-one
+/// constraint over `n` literals with `amo`; the bound such a constraint counts
+/// to is one.
+fn one_of_admitted(
+	slv: &LoweringContext<'_>,
+	n: usize,
+	amo: AtMostOneEncoding,
+	exactly: bool,
+) -> bool {
+	row_admitted(slv, n, 1, wide(n), || amo_clauses(n, amo, exactly))
 }
 
 /// Whether the per-row limits of the lowering admit encoding a constraint of
@@ -250,11 +309,190 @@ impl Reified {
 	}
 }
 
+/// State an all-Boolean row as the clauses of its shape, when the level and the
+/// per-row limits admit it, and report whether it was stated.
+///
+/// `shape` and `k` are what [`bool_shape`] read off the row. Each family is
+/// admitted by its own level: the shapes that are a clause or a fixed
+/// assignment by [`EncodeLevel::Clause`], the at-most-one family by
+/// [`EncodeLevel::AtMostOne`], and so on up the ladder, each priced against
+/// the per-row limits where it creates more than a clause. A shape whose
+/// encoder takes only a [`Forward`] leaves a fully reified row to the
+/// propagators, as does one that cannot name its bound.
+///
+/// [`bool_shape`]: crate::constraints::int_linear::shape::bool_shape
+pub(crate) fn encode_bool_shape(
+	slv: &mut LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	shape: BoolShape,
+	k: DoubleIntVal,
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	reif: Reified,
+) -> Result<bool, LoweringError> {
+	let encoding = slv.encode_level() >= EncodeLevel::Clause;
+	let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
+	let amo = slv.encode_amo();
+	match shape {
+		BoolShape::AllFalse => {
+			if encoding {
+				let lits = bool_lits(terms);
+				conjunction(slv, lits.iter().map(|&l| !l), reif)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::AllTrue => {
+			if encoding {
+				let lits = bool_lits(terms);
+				conjunction(slv, lits.iter().copied(), reif)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::Trivial => {
+			if encoding {
+				conjunction(slv, iter::empty(), reif)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::Unsatisfiable => {
+			if encoding {
+				disjunction(slv, iter::empty(), reif)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::AllButOne => {
+			if one_of
+				&& let Some(fwd) = reif.forward()
+				&& one_of_admitted(slv, terms.len(), amo, true)
+			{
+				let lits = bool_lits(terms).into_iter().map(|l| !l).collect_vec();
+				exactly_one(slv, &lits, amo, fwd)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::ExactlyOne => {
+			if encoding {
+				let lits = bool_lits(terms);
+				match (lits.as_slice(), reif.forward()) {
+					(&[a, b], _) => {
+						xor(slv, a, b, reif)?;
+						return Ok(true);
+					}
+					(_, Some(fwd)) if one_of && one_of_admitted(slv, lits.len(), amo, true) => {
+						exactly_one(slv, &lits, amo, fwd)?;
+						return Ok(true);
+					}
+					_ => {}
+				}
+			}
+		}
+		BoolShape::AtMostOne => {
+			if one_of
+				&& let Some(fwd) = reif.forward()
+				&& one_of_admitted(slv, terms.len(), amo, false)
+			{
+				let lits = bool_lits(terms);
+				at_most_one(slv, &lits, amo, fwd)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::Clause => {
+			if encoding {
+				let lits = bool_lits(terms);
+				disjunction(slv, lits.iter().map(|&l| !l), reif)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::NotEqK => {
+			if encoding {
+				let lits = bool_lits(terms);
+				match (lits.as_slice(), k) {
+					(&[a, b], 0) => {
+						disjunction(slv, [a, b], reif)?;
+						return Ok(true);
+					}
+					(&[a, b], 1) => {
+						xnor(slv, a, b, reif)?;
+						return Ok(true);
+					}
+					(&[a, b], 2) => {
+						disjunction(slv, [!a, !b], reif)?;
+						return Ok(true);
+					}
+					_ => {}
+				}
+			}
+		}
+		BoolShape::Cardinality => {
+			let n = terms.len();
+			let equality = comparator == LinComparator::Equal;
+			// An equality is two networks, one over the literals and one over
+			// their negations, and is priced as both.
+			let clauses = |k: usize| {
+				at_most_k_clauses(n, k)
+					+ if equality {
+						at_most_k_clauses(n, n - k)
+					} else {
+						0
+					}
+			};
+			if slv.encode_level() >= EncodeLevel::Cardinality
+				&& let Some(fwd) = reif.forward()
+				&& let Ok(k) = usize::try_from(k)
+				&& row_admitted(slv, n, wide(k), wide(n), || clauses(k))
+			{
+				let lits = bool_lits(terms);
+				if equality {
+					let rest = lits.iter().map(|&l| !l).collect_vec();
+					at_most_k(slv, &rest, n - k, fwd)?;
+				}
+				at_most_k(slv, &lits, k, fwd)?;
+				return Ok(true);
+			}
+		}
+		BoolShape::PseudoBoolean => {
+			if slv.encode_level() >= EncodeLevel::PseudoBoolean
+				&& let Some(fwd) = reif.forward()
+				&& comparator != LinComparator::NotEqual
+			{
+				let (weighted, bound) = bool_weights(terms, rhs);
+				let pb = slv.encode_pb();
+				let equality = comparator == LinComparator::Equal;
+				let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
+				// An equality is two totalizers, one over the literals and one
+				// over their negations, and is priced as both.
+				let clauses = || {
+					let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
+					at_most_weighted_clauses(&weights, bound, pb)
+						+ if equality {
+							at_most_weighted_clauses(&weights, total - bound, pb)
+						} else {
+							0
+						}
+				};
+				if row_admitted(slv, weighted.len(), bound, total, clauses) {
+					if equality {
+						let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
+						at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
+					}
+					at_most_weighted(slv, &weighted, bound, pb, fwd)?;
+					return Ok(true);
+				}
+			}
+		}
+	}
+	Ok(false)
+}
+
 /// Encode `count(lits) + term = rhs`, or `<=` when `equality` is false, by
 /// channelling a cardinality network onto the order literals of `term`.
 ///
 /// Returns whether the constraint was stated, which is [`false`] where a bound
-/// falls outside what the shape can name and the propagators keep it.
+/// falls outside what the shape can name and the propagators keep it. A bound
+/// that is a decision rather than a constant is its own switch rather than a
+/// level of the ladder: it is the shape that gathering like Boolean terms
+/// creates, so it is measured beside that rewrite. A fully reified constraint
+/// is left to the propagators, as it is for every other counting shape.
 ///
 /// Neither direction of the constraint needs a network to be read backwards.
 /// An upper bound on the count is one network over the literals, paired with
@@ -267,9 +505,16 @@ pub(crate) fn encode_bool_count(
 	lits: &[solver::View<bool>],
 	term: solver::View<IntVal>,
 	rhs: DoubleIntVal,
-	equality: bool,
-	reif: Forward,
+	comparator: LinComparator,
+	reif: Reified,
 ) -> Result<bool, LoweringError> {
+	if !slv.encode_count() {
+		return Ok(false);
+	}
+	let Some(reif) = reif.forward() else {
+		return Ok(false);
+	};
+	let equality = comparator == LinComparator::Equal;
 	/// A bound read off `term`, as the order literals that stand for its
 	/// values, which is how a bound that is a decision rather than a constant
 	/// reaches an encoder.

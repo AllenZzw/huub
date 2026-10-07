@@ -1,38 +1,33 @@
 //! The shape a normalized linear constraint takes, and the choice it leads
 //! to: clauses in the SAT solver or a propagator.
 //!
-//! [`lower_normalized`] is the one place that reads the shape of a row and
-//! dispatches it: the two special equalities first (the unique two-term row
-//! and the injective ternary row, in [`unique`] and [`injective`]), then the
-//! all-Boolean shapes that [`bool_shape`] names and the `encode` submodule
-//! states as clauses, then the count of literals into a decision, and
-//! everything else to the propagators.
+//! [`classify`] reads the shape of a row once, as a [`LinearShape`], in the
+//! order the special cases must be caught in: the two special equalities first
+//! (the unique two-term row and the injective ternary row, in [`unique`] and
+//! [`injective`]), then the all-Boolean shapes that [`bool_shape`] names and
+//! the `encode` submodule states as clauses, then the count of literals into a
+//! decision, and everything else. [`lower_normalized`] records the shape in
+//! the census, offers the row to the one arm that encodes that shape, and
+//! posts the propagators when the arm declines it.
 //!
 //! [`unique`]: crate::constraints::int_linear::unique
 //! [`injective`]: crate::constraints::int_linear::injective
-
-use std::iter;
 
 use itertools::Itertools;
 
 use crate::{
 	IntVal,
-	actions::IntDecisionActions,
-	constraints::{
-		NO_REASON,
-		int_linear::{
-			DoubleIntVal, LinComparator, LinearScheduling, census, encode,
-			encode::encode_bool_count,
-			injective,
-			injective::{IntLinearInjectiveBounds, IntLinearInjectiveDomain, injective_ternary},
-			le_bounds::post_less_eq,
-			ne_value::{IntLinearNotEqImpValue, IntLinearNotEqValue},
-			unique::{UniqueSolution, unique_two_term_solution},
-		},
+	constraints::int_linear::{
+		DoubleIntVal, LinComparator, LinearScheduling, census,
+		encode::{Reified, encode_bool_count, encode_bool_shape},
+		injective::{InjectiveRoles, injective_ternary, lower_injective},
+		le_bounds::post_less_eq,
+		ne_value::{IntLinearNotEqImpValue, IntLinearNotEqValue},
+		unique::{UniqueSolution, encode_unique, unique_two_term_solution},
 	},
-	lower::{AtMostOneEncoding, EncodeLevel, InjectivePropagation, LoweringContext, LoweringError},
+	lower::{LoweringContext, LoweringError},
 	solver,
-	solver::{Decision, IntLitMeaning, view::integer::IntView},
+	solver::{Decision, view::integer::IntView},
 };
 
 /// The shape of an all-Boolean integer linear constraint.
@@ -66,6 +61,45 @@ pub(crate) enum BoolShape {
 	Trivial,
 	/// Satisfied by no assignment of the literals.
 	Unsatisfiable,
+}
+
+/// The shape a normalized linear constraint is lowered as.
+///
+/// Every row takes exactly one shape, which is the arm the census counts it
+/// under and the one encoder it is offered to, so that a row an encoder
+/// declines cannot be offered to a second one, nor counted twice.
+#[derive(Debug)]
+enum LinearShape {
+	/// Every term is Boolean and the bound is a constant.
+	Bool {
+		/// The shape that [`bool_shape`] names.
+		shape: BoolShape,
+		/// The literal count the shape is named by.
+		k: DoubleIntVal,
+	},
+	/// Every term but one is a literal of weight one, and the remaining term
+	/// is the bound.
+	BoolCount {
+		/// The literals, in the order of their terms.
+		lits: Vec<solver::View<bool>>,
+		/// The term that is the bound.
+		term: solver::View<IntVal>,
+		/// The right-hand side with the literals' offsets folded into it.
+		rhs: DoubleIntVal,
+	},
+	/// Two terms of unit coefficient and opposite sign.
+	DifferenceLogic,
+	/// `xy = d·x + y`.
+	InjectiveTernary {
+		/// The description of the row that the census reports.
+		injective: census::Injective,
+		/// The part each term plays.
+		roles: InjectiveRoles,
+	},
+	/// None of the shapes above.
+	Other,
+	/// A two-term `=` or `!=` whose domains admit at most one solution.
+	UniqueTwoTerm(UniqueSolution),
 }
 
 /// Classify an all-Boolean integer linear constraint by the shape of its terms.
@@ -255,51 +289,47 @@ fn bool_count_shape(
 	Some((lits, term?, count_rhs))
 }
 
-/// The literals of an all-Boolean constraint, in the order of its terms.
-///
-/// Only the shape's own literal is taken, because the scale and the offset that
-/// [`bool_shape`] divided and folded away are what leave a shape stated in
-/// terms of the literals alone.
-fn bool_lits(terms: &[solver::View<IntVal>]) -> Vec<solver::View<bool>> {
-	terms
-		.iter()
-		.map(|v| match v.0 {
-			IntView::Bool(bv) => bv.var.into(),
-			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
-		})
-		.collect()
-}
-
-/// The weighted literals of an all-Boolean constraint, in the order of its
-/// terms, and `rhs` with their offsets folded into it.
-///
-/// A weighted shape is the one case [`bool_shape`] classifies without naming a
-/// bound, because no count names one, so the weights and the fold of the
-/// offsets that it performed have to be taken from the terms again here.
-fn bool_weights(
-	terms: &[solver::View<IntVal>],
-	rhs: DoubleIntVal,
-) -> (Vec<(solver::View<bool>, DoubleIntVal)>, DoubleIntVal) {
-	let mut offset = 0;
-	let weighted = terms
-		.iter()
-		.map(|v| match v.0 {
-			IntView::Bool(bv) => {
-				offset += DoubleIntVal::from(bv.offset);
-				(bv.var.into(), DoubleIntVal::from(bv.scale.get()))
-			}
-			_ => unreachable!("`bool_shape` returns `None` unless every term is Boolean"),
-		})
-		.collect();
-	(weighted, rhs - offset)
-}
-
 /// The coefficient a term carries, or [`None`] when it is a constant.
 pub(crate) fn term_scale(t: &solver::View<IntVal>) -> Option<IntVal> {
 	match t.0 {
 		IntView::Const(_) => None,
 		IntView::Bool(v) => Some(v.scale.get()),
 		IntView::Linear(v) => Some(v.scale.get()),
+	}
+}
+
+/// The shape of a normalized row, asked for in the order that the special
+/// cases must be caught in: a two-term equality with one solution is also a
+/// Boolean shape when its terms are literals, and the injective row is a
+/// three-term equality like any other, so the narrower shape is asked for
+/// first.
+fn classify(
+	slv: &LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+) -> LinearShape {
+	if let Some(solution) = unique_two_term_solution(slv, terms, comparator, rhs) {
+		return LinearShape::UniqueTwoTerm(solution);
+	}
+	if let Some((injective, roles)) = injective_ternary(slv, terms, comparator) {
+		return LinearShape::InjectiveTernary { injective, roles };
+	}
+	if let Some((shape, k)) = bool_shape(comparator, rhs, terms) {
+		return LinearShape::Bool { shape, k };
+	}
+	if let Some((lits, term, rhs)) = bool_count_shape(terms, comparator, rhs) {
+		return LinearShape::BoolCount { lits, term, rhs };
+	}
+	if let [t0, t1] = terms
+		&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
+		&& s0.abs() == 1
+		&& s1.abs() == 1
+		&& s0 != s1
+	{
+		LinearShape::DifferenceLogic
+	} else {
+		LinearShape::Other
 	}
 }
 
@@ -321,333 +351,130 @@ pub(crate) fn lower_normalized(
 	full_reif: bool,
 	scheduling: LinearScheduling,
 ) -> Result<(), LoweringError> {
-	let reified = r.map(|_| full_reif);
+	let shape = classify(slv, &terms, comparator, rhs);
+	let injective = match &shape {
+		LinearShape::InjectiveTernary { injective, .. } => Some(*injective),
+		_ => None,
+	};
+	census::record(
+		slv,
+		comparator,
+		r.map(|_| full_reif),
+		&terms,
+		shape.arm(comparator),
+		injective,
+	);
 
-	// The shape of the constraint, asked for in the order that an encoding
-	// would have to be chosen in, so that each arm is the place its encoding
-	// will hang off. Every constraint takes exactly one arm; the arms that
-	// carry no encoding yet fall through to the propagators below.
-	if let Some(solution) = unique_two_term_solution(slv, &terms, comparator, rhs) {
-		// The domains admit at most one solution, so the constraint states a
-		// conjunction of two equality literals rather than a sum, and a handful
-		// of clauses says all of it.
-		census::record(
-			slv,
-			comparator,
-			reified,
-			&terms,
-			match comparator {
-				LinComparator::Equal => "unique-eq",
-				LinComparator::NotEqual => "unique-ne",
-				_ => unreachable!("a unique solution is only sought for `=` and `!=`"),
-			},
-			None,
-		);
-		// The equality literals are only asked for once the level admits
-		// this shape, because asking for one creates it in the solver.
-		if slv.encode_level() >= EncodeLevel::UniqueTwoTerm {
-			let assignment = match solution {
-				UniqueSolution::Assignment(vals) => Some([
-					terms[0].lit(slv, IntLitMeaning::Eq(vals[0])),
-					terms[1].lit(slv, IntLitMeaning::Eq(vals[1])),
-				]),
-				UniqueSolution::Unsatisfiable => None,
-			};
-			return if comparator == LinComparator::Equal {
-				match (assignment, r) {
-					(Some([e0, e1]), None) => {
-						slv.add_clause([e0])?;
-						slv.add_clause([e1])
-					}
-					(Some([e0, e1]), Some(r)) => {
-						slv.add_clause([!r, e0])?;
-						slv.add_clause([!r, e1])?;
-						if full_reif {
-							slv.add_clause([!e0, !e1, r])
-						} else {
-							Ok(())
-						}
-					}
-					(None, None) => Err(slv.declare_conflict(NO_REASON).into()),
-					(None, Some(r)) => slv.add_clause([!r]),
-				}
-			} else {
-				match (assignment, r) {
-					(Some([e0, e1]), None) => slv.add_clause([!e0, !e1]),
-					(Some([e0, e1]), Some(r)) => {
-						slv.add_clause([!r, !e0, !e1])?;
-						if full_reif {
-							slv.add_clause([r, e0])?;
-							slv.add_clause([r, e1])
-						} else {
-							Ok(())
-						}
-					}
-					(None, None) => Ok(()),
-					(None, Some(r)) => {
-						if full_reif {
-							slv.add_clause([r])
-						} else {
-							Ok(())
-						}
-					}
-				}
-			};
+	// Each arm states the row as clauses, or as the propagator of its own,
+	// when the level and the limits admit it, and reports whether it did. A
+	// row its arm declines is posted as propagators like any other.
+	let reif = Reified::new(r, full_reif);
+	let taken = match shape {
+		LinearShape::Bool { shape, k } => {
+			encode_bool_shape(slv, &terms, shape, k, comparator, rhs, reif)?
 		}
-	} else if let Some((injective, roles)) = injective_ternary(slv, &terms, comparator) {
-		census::record(
-			slv,
-			comparator,
-			reified,
-			&terms,
-			"injective-ternary",
-			Some(injective),
-		);
-		// The treatment asked for takes the row when it is not reified; a row
-		// it refuses falls through to the bounds propagators like every other
-		// one.
-		if r.is_none() {
-			let taken = match slv.injective() {
-				InjectivePropagation::Bounds => false,
-				InjectivePropagation::TernaryBounds => {
-					IntLinearInjectiveBounds::post_terms(slv, &terms, roles, rhs)
-				}
-				InjectivePropagation::Domain => {
-					IntLinearInjectiveDomain::post_terms(slv, &terms, roles, rhs)
-				}
-				InjectivePropagation::Clauses => {
-					injective::encode_injective(slv, &terms, roles, rhs)?
-				}
-			};
-			if taken {
-				return Ok(());
-			}
+		LinearShape::BoolCount { lits, term, rhs } => {
+			encode_bool_count(slv, &lits, term, rhs, comparator, reif)?
 		}
-	} else if let Some((shape, k)) = bool_shape(comparator, rhs, &terms) {
-		let encoding = slv.encode_level() >= EncodeLevel::Clause;
-		let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
-		let amo = slv.encode_amo();
-		let reif = encode::Reified::new(r, full_reif);
-		match shape {
-			BoolShape::AllFalse => {
-				census::record(slv, comparator, reified, &terms, "bool-allfalse", None);
-				if encoding {
-					let lits = bool_lits(&terms);
-					return encode::conjunction(slv, lits.iter().map(|&l| !l), reif);
-				}
-			}
-			BoolShape::AllTrue => {
-				census::record(slv, comparator, reified, &terms, "bool-alltrue", None);
-				if encoding {
-					let lits = bool_lits(&terms);
-					return encode::conjunction(slv, lits.iter().copied(), reif);
-				}
-			}
-			BoolShape::Trivial => {
-				census::record(slv, comparator, reified, &terms, "bool-trivial", None);
-				if encoding {
-					return encode::conjunction(slv, iter::empty(), reif);
-				}
-			}
-			BoolShape::Unsatisfiable => {
-				census::record(slv, comparator, reified, &terms, "bool-unsat", None);
-				if encoding {
-					return encode::disjunction(slv, iter::empty(), reif);
-				}
-			}
-			BoolShape::AllButOne => {
-				census::record(slv, comparator, reified, &terms, "bool-allbutone", None);
-				if one_of
-					&& let Some(fwd) = reif.forward()
-					&& one_of_admitted(slv, terms.len(), amo, true)
-				{
-					let lits = bool_lits(&terms).into_iter().map(|l| !l).collect_vec();
-					return encode::exactly_one(slv, &lits, amo, fwd);
-				}
-			}
-			BoolShape::ExactlyOne => {
-				census::record(slv, comparator, reified, &terms, "bool-exactly-one", None);
-				if encoding {
-					let lits = bool_lits(&terms);
-					match (lits.as_slice(), reif.forward()) {
-						(&[a, b], _) => return encode::xor(slv, a, b, reif),
-						(_, Some(fwd)) if one_of && one_of_admitted(slv, lits.len(), amo, true) => {
-							return encode::exactly_one(slv, &lits, amo, fwd);
-						}
-						_ => {}
-					}
-				}
-			}
-			BoolShape::AtMostOne => {
-				census::record(slv, comparator, reified, &terms, "bool-atmostone", None);
-				if one_of
-					&& let Some(fwd) = reif.forward()
-					&& one_of_admitted(slv, terms.len(), amo, false)
-				{
-					let lits = bool_lits(&terms);
-					return encode::at_most_one(slv, &lits, amo, fwd);
-				}
-			}
-			BoolShape::Clause => {
-				census::record(slv, comparator, reified, &terms, "bool-clause", None);
-				if encoding {
-					let lits = bool_lits(&terms);
-					return encode::disjunction(slv, lits.iter().map(|&l| !l), reif);
-				}
-			}
-			BoolShape::NotEqK => {
-				census::record(slv, comparator, reified, &terms, "bool-not-exactly-k", None);
-				if encoding {
-					let lits = bool_lits(&terms);
-					match (lits.as_slice(), k) {
-						(&[a, b], 0) => return encode::disjunction(slv, [a, b], reif),
-						(&[a, b], 1) => return encode::xnor(slv, a, b, reif),
-						(&[a, b], 2) => return encode::disjunction(slv, [!a, !b], reif),
-						_ => {}
-					}
-				}
-			}
-			BoolShape::Cardinality => {
-				census::record(slv, comparator, reified, &terms, "bool-cardinality", None);
-				let n = terms.len();
-				let equality = comparator == LinComparator::Equal;
-				// An equality is two networks, one over the literals and one
-				// over their negations, and is priced as both.
-				let clauses = |k: usize| {
-					encode::at_most_k_clauses(n, k)
-						+ if equality {
-							encode::at_most_k_clauses(n, n - k)
-						} else {
-							0
-						}
-				};
-				if slv.encode_level() >= EncodeLevel::Cardinality
-					&& let Some(fwd) = reif.forward()
-					&& let Ok(k) = usize::try_from(k)
-					&& encode::row_admitted(slv, n, encode::wide(k), encode::wide(n), || clauses(k))
-				{
-					let lits = bool_lits(&terms);
-					if equality {
-						let rest = lits.iter().map(|&l| !l).collect_vec();
-						encode::at_most_k(slv, &rest, n - k, fwd)?;
-					}
-					return encode::at_most_k(slv, &lits, k, fwd);
-				}
-			}
-			BoolShape::PseudoBoolean => {
-				census::record(slv, comparator, reified, &terms, "bool-pseudoboolean", None);
-				if slv.encode_level() >= EncodeLevel::PseudoBoolean
-					&& let Some(fwd) = reif.forward()
-					&& comparator != LinComparator::NotEqual
-				{
-					let (weighted, bound) = bool_weights(&terms, rhs);
-					let pb = slv.encode_pb();
-					let equality = comparator == LinComparator::Equal;
-					let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
-					// An equality is two totalizers, one over the literals and
-					// one over their negations, and is priced as both.
-					let clauses = || {
-						let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
-						encode::at_most_weighted_clauses(&weights, bound, pb)
-							+ if equality {
-								encode::at_most_weighted_clauses(&weights, total - bound, pb)
-							} else {
-								0
-							}
-					};
-					if encode::row_admitted(slv, weighted.len(), bound, total, clauses) {
-						if equality {
-							let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
-							encode::at_most_weighted(slv, &rest, total - bound, pb, fwd)?;
-						}
-						return encode::at_most_weighted(slv, &weighted, bound, pb, fwd);
-					}
-				}
-			}
-		};
-	} else if let Some((lits, term, count_rhs)) = bool_count_shape(&terms, comparator, rhs) {
-		census::record(slv, comparator, reified, &terms, "bool-count-int", None);
-		// A bound that is a decision rather than a constant is its own switch
-		// rather than a level of the ladder: it is the shape that gathering
-		// like Boolean terms creates, so it is measured beside that rewrite,
-		// and reading a network in both directions is its own encoding. A
-		// fully reified constraint is still left to the propagators, as it is
-		// for every other counting shape.
-		if slv.encode_count()
-			&& let Some(fwd) = encode::Reified::new(r, full_reif).forward()
-			&& encode_bool_count(
-				slv,
-				&lits,
-				term,
-				count_rhs,
-				comparator == LinComparator::Equal,
-				fwd,
-			)? {
-			return Ok(());
+		LinearShape::DifferenceLogic | LinearShape::Other => false,
+		LinearShape::InjectiveTernary { roles, .. } => lower_injective(slv, &terms, roles, rhs, r)?,
+		LinearShape::UniqueTwoTerm(solution) => {
+			encode_unique(slv, &terms, comparator, solution, r, full_reif)?
 		}
-	} else if let [t0, t1] = terms.as_slice()
-		&& let (Some(s0), Some(s1)) = (term_scale(t0), term_scale(t1))
-		&& s0.abs() == 1
-		&& s1.abs() == 1
-		&& s0 != s1
-	{
-		census::record(slv, comparator, reified, &terms, "difference-logic", None);
-	} else {
-		census::record(slv, comparator, reified, &terms, "others", None);
+	};
+	if taken {
+		return Ok(());
 	}
+	post_propagators(slv, terms, comparator, rhs, r, full_reif, scheduling);
+	Ok(())
+}
 
+/// Post the propagators that enforce a normalized row, as its comparator and
+/// its reification ask for, scheduled as `scheduling` says.
+fn post_propagators(
+	slv: &mut LoweringContext<'_>,
+	terms: Vec<solver::View<IntVal>>,
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	r: Option<solver::View<bool>>,
+	full_reif: bool,
+	scheduling: LinearScheduling,
+) {
 	let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
-
-	let sched = scheduling;
 	match (comparator, r) {
 		(LinComparator::Equal, None) => {
 			// coeffs * vars >= c <=> -coeffs * vars <= -c
-			post_less_eq(slv, negate_terms(&terms), -rhs, None, sched);
+			post_less_eq(slv, negate_terms(&terms), -rhs, None, scheduling);
 			// coeffs * vars <= c
-			post_less_eq(slv, terms, rhs, None, sched);
+			post_less_eq(slv, terms, rhs, None, scheduling);
 		}
 		(LinComparator::Equal, Some(r)) => {
 			if full_reif {
 				IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms.clone(), rhs, !r);
 			}
-			post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), sched);
-			post_less_eq(slv, terms, rhs, Some(r), sched);
+			post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), scheduling);
+			post_less_eq(slv, terms, rhs, Some(r), scheduling);
 		}
 		(LinComparator::LessEq, None) => {
-			post_less_eq(slv, terms, rhs, None, sched);
+			post_less_eq(slv, terms, rhs, None, scheduling);
 		}
 		(LinComparator::LessEq, Some(r)) => {
 			if full_reif {
-				post_less_eq(slv, negate_terms(&terms), -(rhs + 1), Some(!r), sched);
+				post_less_eq(slv, negate_terms(&terms), -(rhs + 1), Some(!r), scheduling);
 			}
-			post_less_eq(slv, terms, rhs, Some(r), sched);
+			post_less_eq(slv, terms, rhs, Some(r), scheduling);
 		}
 		(LinComparator::NotEqual, None) => {
 			IntLinearNotEqValue::post(slv, terms, rhs);
 		}
 		(LinComparator::NotEqual, Some(r)) => {
 			if full_reif {
-				post_less_eq(slv, terms.clone(), rhs, Some(!r), sched);
-				post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), sched);
+				post_less_eq(slv, terms.clone(), rhs, Some(!r), scheduling);
+				post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), scheduling);
 			}
 			IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
 		}
 	}
-	Ok(())
 }
 
-/// Whether the per-row limits admit encoding an at-most-one or exactly-one
-/// constraint over `n` literals with `amo`; the bound such a constraint counts
-/// to is one.
-fn one_of_admitted(
-	slv: &LoweringContext<'_>,
-	n: usize,
-	amo: AtMostOneEncoding,
-	exactly: bool,
-) -> bool {
-	encode::row_admitted(slv, n, 1, encode::wide(n), || {
-		encode::amo_clauses(n, amo, exactly)
-	})
+impl BoolShape {
+	/// The name the census counts the shape under.
+	fn arm(self) -> &'static str {
+		match self {
+			BoolShape::AllButOne => "bool-allbutone",
+			BoolShape::AllFalse => "bool-allfalse",
+			BoolShape::AllTrue => "bool-alltrue",
+			BoolShape::AtMostOne => "bool-atmostone",
+			BoolShape::Cardinality => "bool-cardinality",
+			BoolShape::Clause => "bool-clause",
+			BoolShape::ExactlyOne => "bool-exactly-one",
+			BoolShape::NotEqK => "bool-not-exactly-k",
+			BoolShape::PseudoBoolean => "bool-pseudoboolean",
+			BoolShape::Trivial => "bool-trivial",
+			BoolShape::Unsatisfiable => "bool-unsat",
+		}
+	}
+}
+
+impl LinearShape {
+	/// The name the census counts the shape under; `comparator` tells the two
+	/// unique two-term rows apart.
+	fn arm(&self, comparator: LinComparator) -> &'static str {
+		match self {
+			LinearShape::Bool { shape, .. } => shape.arm(),
+			LinearShape::BoolCount { .. } => "bool-count-int",
+			LinearShape::DifferenceLogic => "difference-logic",
+			LinearShape::InjectiveTernary { .. } => "injective-ternary",
+			LinearShape::Other => "others",
+			LinearShape::UniqueTwoTerm(_) => match comparator {
+				LinComparator::Equal => "unique-eq",
+				LinComparator::NotEqual => "unique-ne",
+				LinComparator::LessEq => {
+					unreachable!("a unique solution is only sought for `=` and `!=`")
+				}
+			},
+		}
+	}
 }
 
 #[cfg(test)]
