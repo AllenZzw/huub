@@ -965,6 +965,37 @@ mod tests {
     1, 3, 1, 2
     1, 3, 2, 1"#]],
 			);
+
+			// Weighted Boolean terms, which the advisor attributes from the two
+			// values each can take, in a plain and a reified row.
+			let mut prb = Model::default();
+			let r = prb.new_bool_decision();
+			let x = prb.new_bool_decision();
+			let y = prb.new_bool_decision();
+			let z = prb.new_bool_decision();
+			prb.linear(x * 2 + y * 1 + z * 1)
+				.le(2)
+				.scheduling(scheduling)
+				.post()
+				.unwrap();
+			prb.linear(x * 1 + y * 2 - z * 1)
+				.ge(1)
+				.implied_by(r)
+				.scheduling(scheduling)
+				.post()
+				.unwrap();
+			prb.expect_solutions(
+				&[r, x, y, z],
+				expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    true, false, true, false
+    true, false, true, true
+    true, true, false, false"#]],
+			);
 		}
 	}
 

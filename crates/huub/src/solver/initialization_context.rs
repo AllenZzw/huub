@@ -191,8 +191,22 @@ impl InitializationContext<'_> {
 	///
 	/// Used by [`Solver::advise_on_bool_change`] and
 	/// [`Solver::advise_on_int_change`].
+	///
+	/// A literal has only one event, becoming fixed, so a propagator that
+	/// subscribes to it a second time with the same data (for instance once
+	/// per bound of an integer view backed by the literal) has made the same
+	/// subscription twice. Only one advisor is kept, so that the propagator is
+	/// advised of the fixing once and cannot account for it twice.
 	fn add_lit_advisor(&mut self, lit: Decision<bool>, data: u64, bool2int: bool) {
-		// Otherwise, add the advisor to the engine
+		let prop = self.prop;
+		let advisors = &self.state.advisors;
+		if let Some(activations) = self.state.bool_activation.get(&lit.0.var())
+			&& activations
+				.iter()
+				.any(|&act| is_advisor_of(advisors, act, prop, data))
+		{
+			return;
+		}
 		self.state.advisors.push(AdvisorDef {
 			bool2int,
 			data,

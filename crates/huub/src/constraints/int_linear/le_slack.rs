@@ -187,10 +187,9 @@ where
 	///   again on each one, so the last advice for a batch of changes is taken
 	///   with all of them applied.
 	/// - They can be *too small*, because a term whose domain is nearly the
-	///   full [`IntVal`] range, or a change that could not be attributed to a
-	///   single value, saturates the slack towards [`IntVal::MIN`]. That only
-	///   schedules the propagator when it has nothing to do, and this recompute
-	///   then restores the exact value.
+	///   full [`IntVal`] range saturates the slack towards [`IntVal::MIN`].
+	///   That only schedules the propagator when it has nothing to do, and this
+	///   recompute then restores the exact value.
 	fn resync<E>(&self, ctx: &mut E::PropagationContext<'_>, lb_sum: OF::Accumulator)
 	where
 		E: ReasoningEngine,
@@ -251,18 +250,27 @@ where
 		event: IntEvent,
 		previous: Option<IntVal>,
 	) -> bool {
-		let Some(previous) = previous else {
-			// A term backed by a Boolean is advised through its literal, which is
-			// only ever reported as becoming fixed and carries no value to
-			// attribute the change to. The maintained slack can then only be
-			// brought up to date by running the propagator.
-			debug_assert_eq!(event, IntEvent::Fixed);
-			// Saturate the slack so that it stays an under-estimate until the
-			// propagator runs and recomputes it.
-			let _ = ctx.set_trailed(self.slack, IntVal::MIN);
-			return true;
-		};
 		let term = self.inner.terms[data as usize].clone();
+		let Some(previous) = previous else {
+			// A term backed by a Boolean is advised through its literal, which
+			// is only ever reported as becoming fixed and carries no value
+			// to attribute the change to. The two values the term can take
+			// are known, though, and the fixing has raised its minimum from
+			// the lesser of them to the value taken, and lowered its maximum
+			// from the greater of them to that value.
+			debug_assert_eq!(event, IntEvent::Fixed);
+			let (v0, v1) = (
+				term.transform_decision_val(0),
+				term.transform_decision_val(1),
+			);
+			let value = term.min(ctx);
+			debug_assert_eq!(value, term.max(ctx));
+			Self::shift(ctx, self.slack, v0.min(v1), value);
+			if TRACK_MAX {
+				Self::shift(ctx, self.max_slack, v0.max(v1), value);
+			}
+			return self.should_enqueue(ctx);
+		};
 		let previous = term.transform_decision_val(previous);
 		match event {
 			IntEvent::LowerBound => Self::shift(ctx, self.slack, previous, term.min(ctx)),
@@ -293,8 +301,11 @@ where
 		for (i, v) in self.inner.terms.iter().enumerate() {
 			v.advise_when(ctx, IntPropCond::LowerBound, i as u64);
 			if TRACK_MAX {
-				// A second subscription, rather than `IntPropCond::Bounds`, so that
-				// each bound is advised of separately and can be attributed.
+				// A second subscription, rather than `IntPropCond::Bounds`, so
+				// that each bound is advised of separately and can be
+				// attributed. A term backed by a Boolean has one event for
+				// both bounds, and the second subscription is folded into
+				// the first, so that the fixing is accounted for once.
 				v.advise_when(ctx, IntPropCond::UpperBound, i as u64);
 			}
 		}
@@ -344,10 +355,10 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
-		IntSet,
+		IntSet, IntVal,
 		actions::IntInspectionActions,
 		constraints::int_linear::{IntLinearLessEqBounds, IntLinearLessEqSlack},
-		solver::{IntLitMeaning, LiteralStrategy, Solver},
+		solver::{IntLitMeaning, LiteralStrategy, Solver, View},
 	};
 
 	/// Once the sum of the maxima fits under the right-hand side the constraint
@@ -413,6 +424,104 @@ mod tests {
 		}
 	}
 
+	/// A term backed by a Boolean is advised of its fixing without a value, and
+	/// the advisor has to attribute it from the two values the term can take:
+	/// a fixing that leaves enough slack must not schedule the propagator, in
+	/// either direction and under either sign of the term, while one that
+	/// uses the slack up must.
+	#[test]
+	#[traced_test]
+	fn slack_attributes_boolean_fixings() {
+		let bools = |slv: &mut Solver, n: usize| -> Vec<View<IntVal>> {
+			(0..n)
+				.map(|_| View::from(slv.new_bool_decision()) * 1)
+				.collect()
+		};
+
+		// Plenty of room: neither a literal fixed true nor one fixed false can
+		// let anything be pruned.
+		let mut slv = Solver::default();
+		let t = bools(&mut slv, 3);
+		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, t.clone(), 10);
+		let _ = slv.propagate_next().unwrap();
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(1));
+		assert!(!slv.propagator_enqueued(0));
+		slv.assign_int_lit(t[1], IntLitMeaning::Eq(0));
+		assert!(!slv.propagator_enqueued(0));
+
+		// A row at its bound: a literal fixed true uses the whole slack, and
+		// the propagator has to fix the other two false.
+		let mut slv = Solver::default();
+		let t = bools(&mut slv, 3);
+		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, t.clone(), 1);
+		let _ = slv.propagate_next().unwrap();
+		slv.assign_int_lit(t[2], IntLitMeaning::Eq(0));
+		assert!(!slv.propagator_enqueued(0));
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(1));
+		assert!(slv.propagator_enqueued(0));
+		let propagated = slv.propagate_next().unwrap();
+		assert_eq!(propagated.len(), 1);
+		assert_eq!(t[1].bounds(&slv), (0, 0));
+
+		// A negated, offset term `3 - 2b` takes the values 3 (b false) and 1 (b
+		// true): the fixing that raises the minimum is the one to false.
+		for (fixed, enqueued) in [(true, false), (false, true)] {
+			let mut slv = Solver::default();
+			let b = slv.new_bool_decision();
+			let t = View::from(b) * -2 + 3;
+			let u = View::from(slv.new_bool_decision()) * 1;
+			IntLinearLessEqSlack::<_, _, false>::post(&mut slv, vec![t, u], 3);
+			let _ = slv.propagate_next().unwrap();
+			slv.assign_int_lit(t, IntLitMeaning::Eq(if fixed { 1 } else { 3 }));
+			assert_eq!(slv.propagator_enqueued(0), enqueued, "b fixed {fixed}");
+			if enqueued {
+				let propagated = slv.propagate_next().unwrap();
+				assert_eq!(propagated.len(), 1);
+				assert_eq!(u.bounds(&slv), (0, 0));
+			}
+		}
+	}
+
+	/// With the maxima tracked, a term backed by a Boolean is subscribed once
+	/// for both bounds, so its fixing moves the entailment slack exactly once:
+	/// a row that is not entailed keeps propagating, and one that is stops
+	/// being scheduled.
+	#[test]
+	#[traced_test]
+	fn slack_entailment_attributes_boolean_fixings() {
+		let bools = |slv: &mut Solver, n: usize| -> Vec<View<IntVal>> {
+			(0..n)
+				.map(|_| View::from(slv.new_bool_decision()) * 1)
+				.collect()
+		};
+
+		// `a + b + c <= 1`: with `a` false the row is not yet entailed, so `b`
+		// true has to fix `c` false. Counting the fixing of `a` twice would
+		// declare the row entailed and lose that propagation.
+		let mut slv = Solver::default();
+		let t = bools(&mut slv, 3);
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1);
+		let _ = slv.propagate_next().unwrap();
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
+		assert!(!slv.propagator_enqueued(0));
+		slv.assign_int_lit(t[1], IntLitMeaning::Eq(1));
+		assert!(slv.propagator_enqueued(0));
+		let propagated = slv.propagate_next().unwrap();
+		assert_eq!(propagated.len(), 1);
+		assert_eq!(t[2].bounds(&slv), (0, 0));
+
+		// With `a` and `b` false the row is entailed, and `c` true, which would
+		// otherwise use up the slack, no longer schedules it.
+		let mut slv = Solver::default();
+		let t = bools(&mut slv, 3);
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1);
+		let _ = slv.propagate_next().unwrap();
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
+		slv.assign_int_lit(t[1], IntLitMeaning::Eq(0));
+		slv.assign_int_lit(t[2], IntLitMeaning::Eq(1));
+		assert!(!slv.propagator_enqueued(0));
+	}
+
 	/// A change that leaves enough slack for every term must not schedule the
 	/// propagator, while one that does not must schedule it.
 	#[test]
@@ -436,7 +545,8 @@ mod tests {
 		slv.assign_int_lit(a, IntLitMeaning::GreaterEq(1));
 		assert!(!slv.propagator_enqueued(0));
 
-		// Once the slack drops below the largest span, the propagator has to run.
+		// Once the slack drops below the largest span, the propagator has to
+		// run.
 		let mut slv2 = Solver::default();
 		let x = slv2
 			.new_int_decision(0..=10)
