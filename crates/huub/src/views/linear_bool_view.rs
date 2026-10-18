@@ -219,6 +219,15 @@ where
 	Var: BoolInspectionActions<Ctx>,
 {
 	fn lit_relaxed(&self, ctx: &Ctx, meaning: IntLitMeaning) -> (Ctx::Atom, IntLitMeaning) {
+		// A bound that the two values of the view satisfy anyway is the
+		// constant `true`, which stands for the bound the view has regardless,
+		// so that a caller that charges for the weakening is told what it got.
+		let (low, high) = (self.offset, self.scale.get() + self.offset);
+		let meaning = match self.reverse_meaning(meaning) {
+			Ok(IntLitMeaning::GreaterEq(v)) if v <= 0 => IntLitMeaning::GreaterEq(low),
+			Ok(IntLitMeaning::Less(v)) if v >= 2 => IntLitMeaning::Less(high.saturating_add(1)),
+			_ => meaning,
+		};
 		(self.try_lit(ctx, meaning).unwrap(), meaning)
 	}
 }

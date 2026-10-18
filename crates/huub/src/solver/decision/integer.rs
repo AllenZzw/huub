@@ -619,7 +619,9 @@ impl IntDecision {
 	}
 
 	/// Returns the boolean view associated with `≥ v` if it exists or weaker
-	/// version otherwise.
+	/// version otherwise, together with the bound that the returned view
+	/// stands for: `v` itself, the value of a weaker literal, or the minimum
+	/// of the domain when the view is the constant `true`.
 	///
 	/// ## Warning
 	/// This function assumes that `v <= lb`.
@@ -629,8 +631,11 @@ impl IntDecision {
 		Decision<bool>: BoolInspectionActions<T>,
 	{
 		debug_assert!(v <= self.lower_bound(trail));
-		if v <= *self.domain.min().unwrap() {
-			return (true.into(), v);
+		// The constant `true` stands for the bound the domain has anyway, which
+		// is what a caller that charges for the weakening has to be told.
+		let root = *self.domain.min().unwrap();
+		if v <= root {
+			return (true.into(), root);
 		}
 
 		match &self.order_encoding {
@@ -639,7 +644,7 @@ impl IntDecision {
 				(Decision(!storage.index(offset[0])).into(), v)
 			}
 			OrderStorage::Lazy(storage) => {
-				let mut ret = (true.into(), v);
+				let mut ret = (true.into(), root);
 				let lb_index = trail.trailed(storage.lb_index);
 				let mut index = if lb_index < 0 {
 					return ret;
@@ -664,7 +669,9 @@ impl IntDecision {
 	}
 
 	/// Returns the boolean view associated with `< v` if it exists or weaker
-	/// version otherwise.
+	/// version otherwise, together with the bound that the returned view
+	/// stands for: `v` itself, the value of a weaker literal, or one past the
+	/// maximum of the domain when the view is the constant `true`.
 	///
 	/// ## Warning
 	/// This function assumes that `v >= ub`.
@@ -674,8 +681,11 @@ impl IntDecision {
 		Decision<bool>: BoolInspectionActions<T>,
 	{
 		debug_assert!(v >= self.upper_bound(trail));
+		// The constant `true` stands for the bound the domain has anyway, which
+		// is what a caller that charges for the weakening has to be told.
+		let root = self.domain.max().unwrap().saturating_add(1);
 		if v > *self.domain.max().unwrap() {
-			return (true.into(), v);
+			return (true.into(), root);
 		}
 
 		match &self.order_encoding {
@@ -685,7 +695,7 @@ impl IntDecision {
 				(bv, v)
 			}
 			OrderStorage::Lazy(storage) => {
-				let mut ret = (true.into(), v);
+				let mut ret = (true.into(), root);
 				let ub_index = trail.trailed(storage.ub_index);
 				let mut index = if ub_index < 0 {
 					return ret;
