@@ -852,7 +852,9 @@ mod tests {
 		constraints::{
 			int_linear::{
 				IntLinearInjectiveBounds, IntLinearInjectiveDomain, IntLinearLessEqBounds,
-				LinComparator, TermPart, census,
+				LinComparator,
+				LinearExplanation::Tight,
+				TermPart, census,
 				injective::{InjectiveRoles, injective_parts},
 			},
 			int_unique::IntUniqueDomain,
@@ -987,8 +989,8 @@ mod tests {
 					assert!(IntLinearInjectiveDomain::post(&mut slv, vx, vy, vv, d));
 				} else {
 					let scale = NonZero::new(d).unwrap();
-					IntLinearLessEqBounds::post(&mut slv, [vx * scale, vy, -vv], 0);
-					IntLinearLessEqBounds::post(&mut slv, [-(vx * scale), -vy, vv], 0);
+					IntLinearLessEqBounds::post(&mut slv, [vx * scale, vy, -vv], 0, Tight);
+					IntLinearLessEqBounds::post(&mut slv, [-(vx * scale), -vy, vv], 0, Tight);
 				}
 				let mut solns = Vec::new();
 				let vars = vec![vx, vy, vv];
@@ -1249,8 +1251,8 @@ mod tests {
 						assert!(IntLinearInjectiveBounds::post(slv, vx, vy, vv, d));
 					} else {
 						let scale = NonZero::new(d).unwrap();
-						IntLinearLessEqBounds::post(slv, [vx * scale, vy, -vv], 0);
-						IntLinearLessEqBounds::post(slv, [-(vx * scale), -vy, vv], 0);
+						IntLinearLessEqBounds::post(slv, [vx * scale, vy, -vv], 0, Tight);
+						IntLinearLessEqBounds::post(slv, [-(vx * scale), -vy, vv], 0, Tight);
 					}
 				};
 				// The root bounds and the solutions come from separate solvers,

@@ -18,7 +18,7 @@ use itertools::Itertools;
 use crate::{
 	IntVal,
 	constraints::int_linear::{
-		DoubleIntVal, LinComparator, LinearScheduling, census,
+		DoubleIntVal, LinComparator, LinearPropagation, census,
 		encode::{Reified, encode_bool_count, encode_bool_shape},
 		injective::{InjectiveRoles, injective_ternary, lower_injective},
 		le_bounds::post_less_eq,
@@ -349,7 +349,7 @@ pub(crate) fn lower_normalized(
 	rhs: DoubleIntVal,
 	r: Option<solver::View<bool>>,
 	full_reif: bool,
-	scheduling: LinearScheduling,
+	propagation: LinearPropagation,
 ) -> Result<(), LoweringError> {
 	let shape = classify(slv, &terms, comparator, rhs);
 	let injective = match &shape {
@@ -385,12 +385,12 @@ pub(crate) fn lower_normalized(
 	if taken {
 		return Ok(());
 	}
-	post_propagators(slv, terms, comparator, rhs, r, full_reif, scheduling);
+	post_propagators(slv, terms, comparator, rhs, r, full_reif, propagation);
 	Ok(())
 }
 
 /// Post the propagators that enforce a normalized row, as its comparator and
-/// its reification ask for, scheduled as `scheduling` says.
+/// its reification ask for, scheduled and explained as `propagation` says.
 fn post_propagators(
 	slv: &mut LoweringContext<'_>,
 	terms: Vec<solver::View<IntVal>>,
@@ -398,39 +398,39 @@ fn post_propagators(
 	rhs: DoubleIntVal,
 	r: Option<solver::View<bool>>,
 	full_reif: bool,
-	scheduling: LinearScheduling,
+	propagation: LinearPropagation,
 ) {
 	let negate_terms = |terms: &[solver::View<IntVal>]| terms.iter().map(|&v| -v).collect_vec();
 	match (comparator, r) {
 		(LinComparator::Equal, None) => {
 			// coeffs * vars >= c <=> -coeffs * vars <= -c
-			post_less_eq(slv, negate_terms(&terms), -rhs, None, scheduling);
+			post_less_eq(slv, negate_terms(&terms), -rhs, None, propagation);
 			// coeffs * vars <= c
-			post_less_eq(slv, terms, rhs, None, scheduling);
+			post_less_eq(slv, terms, rhs, None, propagation);
 		}
 		(LinComparator::Equal, Some(r)) => {
 			if full_reif {
 				IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms.clone(), rhs, !r);
 			}
-			post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), scheduling);
-			post_less_eq(slv, terms, rhs, Some(r), scheduling);
+			post_less_eq(slv, negate_terms(&terms), -rhs, Some(r), propagation);
+			post_less_eq(slv, terms, rhs, Some(r), propagation);
 		}
 		(LinComparator::LessEq, None) => {
-			post_less_eq(slv, terms, rhs, None, scheduling);
+			post_less_eq(slv, terms, rhs, None, propagation);
 		}
 		(LinComparator::LessEq, Some(r)) => {
 			if full_reif {
-				post_less_eq(slv, negate_terms(&terms), -(rhs + 1), Some(!r), scheduling);
+				post_less_eq(slv, negate_terms(&terms), -(rhs + 1), Some(!r), propagation);
 			}
-			post_less_eq(slv, terms, rhs, Some(r), scheduling);
+			post_less_eq(slv, terms, rhs, Some(r), propagation);
 		}
 		(LinComparator::NotEqual, None) => {
 			IntLinearNotEqValue::post(slv, terms, rhs);
 		}
 		(LinComparator::NotEqual, Some(r)) => {
 			if full_reif {
-				post_less_eq(slv, terms.clone(), rhs, Some(!r), scheduling);
-				post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), scheduling);
+				post_less_eq(slv, terms.clone(), rhs, Some(!r), propagation);
+				post_less_eq(slv, negate_terms(&terms), -rhs, Some(!r), propagation);
 			}
 			IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
 		}

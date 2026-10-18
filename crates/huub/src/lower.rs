@@ -34,7 +34,7 @@ use crate::{
 		BoxedConstraint, BoxedPropagator, Constraint, NO_REASON, Nogood,
 		int_array_minimum::IntArrayMinimumBounds,
 		int_div::IntDivBounds,
-		int_linear::{IntEq, IntLinear, LinComparator, LinearScheduling},
+		int_linear::{IntEq, IntLinear, LinComparator, LinearExplanation, LinearScheduling},
 		int_mul::IntMulBounds,
 		int_pow::IntPowBounds,
 	},
@@ -270,6 +270,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// order encoding is created lazily.
 	#[builder(default = Lowerer::DEFAULT_INT_EAGER_LIMIT)]
 	int_eager_limit: usize,
+	/// How the bounds propagator of a linear constraint explains what it
+	/// infers, for the constraints that do not choose for themselves.
+	#[builder(default = Lowerer::DEFAULT_LINEAR_EXPLANATION)]
+	linear_explanation: LinearExplanation,
 	/// When the bounds propagator of a linear constraint is scheduled, for the
 	/// constraints that do not choose for themselves.
 	#[builder(default = Lowerer::DEFAULT_LINEAR_SCHEDULING)]
@@ -486,6 +490,9 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode_pb: PseudoBooleanEncoding,
 	/// How an injective ternary linear equality is propagated.
 	pub(crate) injective: InjectivePropagation,
+	/// How the bounds propagator of a linear constraint explains what it
+	/// infers, for the constraints that do not choose for themselves.
+	pub(crate) linear_explanation: LinearExplanation,
 	/// When the bounds propagator of a linear constraint is scheduled, for the
 	/// constraints that do not choose for themselves.
 	pub(crate) linear_scheduling: LinearScheduling,
@@ -863,6 +870,13 @@ impl Lowerer {
 	/// not explicitly set.
 	pub const DEFAULT_INT_EAGER_LIMIT: usize = 255;
 	/// The default value when
+	/// [`linear_explanation`](Lowerer::linear_explanation) is not explicitly
+	/// set.
+	///
+	/// A tight explanation is the one the propagator has always given; the
+	/// lifted one is opt-in until the sweep that compares them is read.
+	pub const DEFAULT_LINEAR_EXPLANATION: LinearExplanation = LinearExplanation::Tight;
+	/// The default value when
 	/// [`linear_scheduling`](Lowerer::linear_scheduling) is not explicitly
 	/// set.
 	///
@@ -989,6 +1003,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			injective: complete.injective,
 			inprocessing: complete.inprocessing,
 			int_eager_limit: complete.int_eager_limit,
+			linear_explanation: complete.linear_explanation,
 			linear_scheduling: complete.linear_scheduling,
 			preprocessing: complete.preprocessing,
 			preprocessing_light: complete.preprocessing_light,
@@ -1066,6 +1081,7 @@ impl LowererComplete<&mut Model> {
 			injective,
 			inprocessing,
 			int_eager_limit,
+			linear_explanation,
 			linear_scheduling,
 			preprocessing,
 			preprocessing_light,
@@ -1164,6 +1180,7 @@ impl LowererComplete<&mut Model> {
 				encode_max_terms,
 				encode_pb,
 				injective,
+				linear_explanation,
 				linear_scheduling,
 			},
 		);
@@ -1301,6 +1318,12 @@ impl<'a> LoweringContext<'a> {
 	/// How an injective ternary linear equality is propagated.
 	pub(crate) fn injective(&self) -> InjectivePropagation {
 		self.options.injective
+	}
+
+	/// How the bounds propagator of a linear constraint explains what it
+	/// infers, for the constraints that do not choose for themselves.
+	pub(crate) fn linear_explanation(&self) -> LinearExplanation {
+		self.options.linear_explanation
 	}
 
 	/// When the bounds propagator of a linear constraint is scheduled, for the

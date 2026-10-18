@@ -91,6 +91,10 @@ pub struct IntLinear<OF: OverflowMode> {
 	/// constraint are scheduled, or [`None`] to take the one lowering is
 	/// configured with.
 	pub(crate) scheduling: Option<LinearScheduling>,
+	/// Strategy used to explain what the bounds consistent propagators for this
+	/// constraint infer, or [`None`] to take the one lowering is configured
+	/// with.
+	pub(crate) explanation: Option<LinearExplanation>,
 }
 
 impl<OF: OverflowMode> IntLinear<OF> {
@@ -571,13 +575,16 @@ where
 		};
 
 		let rhs: DoubleIntVal = rhs.into();
-		let scheduling = self.scheduling.unwrap_or(slv.linear_scheduling());
+		let propagation = LinearPropagation {
+			scheduling: self.scheduling.unwrap_or(slv.linear_scheduling()),
+			explanation: self.explanation.unwrap_or(slv.linear_explanation()),
+		};
 		let collect_policy = slv.collect_terms();
 		if collect_policy == CollectTerms::Off {
 			// Lower the constraint as it is, without collecting terms into
 			// sums.
 			census::with_origin("model", || {
-				lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, scheduling)
+				lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, propagation)
 			})
 		} else {
 			// Collect the terms that share a coefficient into sum decisions.
@@ -597,7 +604,7 @@ where
 						0,
 						None,
 						false,
-						scheduling,
+						propagation,
 					)?;
 				}
 				Ok::<_, LoweringError>(())
@@ -615,7 +622,7 @@ where
 					collected.rhs,
 					r,
 					full_reif,
-					scheduling,
+					propagation,
 				)
 			})
 		}
@@ -674,6 +681,33 @@ pub enum LinearScheduling {
 	/// is entailed. This filters more, at the cost of watching both bounds of
 	/// every term instead of one.
 	SlackEntailment,
+}
+
+/// Strategy used to explain what the bounds consistent propagator for a linear
+/// constraint infers.
+///
+/// The strategies differ only in the clause an inference is explained with,
+/// never in what is inferred.
+#[derive(Clone, Copy, Debug, DeepClone, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum LinearExplanation {
+	/// Explain an inference by the current minimum of every other term.
+	#[default]
+	Tight,
+	/// Weaken the minima in the explanation as far as the inference allows, and
+	/// leave out the terms whose minimum is not needed at all, so that the
+	/// clause holds in more states of the search than the one it was made in.
+	Lifted,
+}
+
+/// How the bounds consistent propagators of a linear constraint are scheduled
+/// and how they explain what they infer.
+#[derive(Clone, Copy, Debug, DeepClone, Default, Eq, Hash, PartialEq)]
+pub(crate) struct LinearPropagation {
+	/// When the propagators are scheduled.
+	pub(crate) scheduling: LinearScheduling,
+	/// How the propagators explain their inferences.
+	pub(crate) explanation: LinearExplanation,
 }
 
 /// The result of normalizing the terms of an [`IntLinear`] constraint.
@@ -830,9 +864,10 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
-		IntVal,
+		IntSet, IntVal,
 		constraints::int_linear::{
-			DoubleIntVal, LinComparator, LinearScheduling, NormalizedRhs, gcd, normalize_rhs,
+			DoubleIntVal, LinComparator, LinearExplanation, LinearScheduling, NormalizedRhs, gcd,
+			normalize_rhs,
 		},
 		model::{Model, view::View},
 		solver::Solver,
@@ -996,6 +1031,88 @@ mod tests {
     true, false, true, true
     true, true, false, false"#]],
 			);
+		}
+	}
+
+	/// The explanation strategy must not change what the propagators infer,
+	/// only the clauses they learn from, so under every scheduling both
+	/// strategies have to admit the same solutions: with scaled and negated
+	/// terms, Boolean terms of weight two, a hole in a domain, and a reified
+	/// row, which is where the lifted explanation differs.
+	#[test]
+	#[traced_test]
+	fn explanation_preserves_solutions() {
+		for scheduling in [
+			LinearScheduling::Eager,
+			LinearScheduling::Slack,
+			LinearScheduling::SlackEntailment,
+		] {
+			for explanation in [LinearExplanation::Tight, LinearExplanation::Lifted] {
+				let mut prb = Model::default();
+				let r = prb.new_bool_decision();
+				let a = prb.new_int_decision(IntSet::from_iter([0..=1, 4..=5]));
+				let b = prb.new_int_decision(0..=3);
+				let x = prb.new_bool_decision();
+				let y = prb.new_bool_decision();
+				prb.linear(a * 3 + b * 2 + x * 2 + y * 1)
+					.le(13)
+					.scheduling(scheduling)
+					.explanation(explanation)
+					.post()
+					.unwrap();
+				prb.linear(a - b * 2 + y * 2)
+					.ge(-1)
+					.scheduling(scheduling)
+					.explanation(explanation)
+					.post()
+					.unwrap();
+				prb.linear(a * 1 + b * 1 + x * 2)
+					.le(4)
+					.implied_by(r)
+					.scheduling(scheduling)
+					.explanation(explanation)
+					.post()
+					.unwrap();
+				prb.expect_solutions(
+					&[r.into(), a, b, x.into(), y.into()],
+					expect![[r#"
+    0, 0, 0, 0, 0
+    0, 0, 0, 0, 1
+    0, 0, 0, 1, 0
+    0, 0, 0, 1, 1
+    0, 0, 1, 0, 1
+    0, 0, 1, 1, 1
+    0, 1, 0, 0, 0
+    0, 1, 0, 0, 1
+    0, 1, 0, 1, 0
+    0, 1, 0, 1, 1
+    0, 1, 1, 0, 0
+    0, 1, 1, 0, 1
+    0, 1, 1, 1, 0
+    0, 1, 1, 1, 1
+    0, 1, 2, 0, 1
+    0, 1, 2, 1, 1
+    0, 4, 0, 0, 0
+    0, 4, 0, 0, 1
+    1, 0, 0, 0, 0
+    1, 0, 0, 0, 1
+    1, 0, 0, 1, 0
+    1, 0, 0, 1, 1
+    1, 0, 1, 0, 1
+    1, 0, 1, 1, 1
+    1, 1, 0, 0, 0
+    1, 1, 0, 0, 1
+    1, 1, 0, 1, 0
+    1, 1, 0, 1, 1
+    1, 1, 1, 0, 0
+    1, 1, 1, 0, 1
+    1, 1, 1, 1, 0
+    1, 1, 1, 1, 1
+    1, 1, 2, 0, 1
+    1, 4, 0, 0, 0
+    1, 4, 0, 0, 1"#]],
+				);
+			}
 		}
 	}
 

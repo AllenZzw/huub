@@ -14,14 +14,16 @@ use std::any::TypeId;
 use crate::{
 	DeepClone, IntVal,
 	actions::{
-		InitActions, IntEvent, IntInspectionActions, IntPropCond, PostingActions, ReasoningEngine,
-		Trailed, TrailingActions,
+		DeferReasonActions, InitActions, IntEvent, IntInspectionActions, IntPropCond,
+		PostingActions, PropagationActions, ReasoningEngine, Trailed, TrailingActions,
 	},
 	constraints::{
 		BoolSolverActions, IntSolverActions, Propagator,
 		int_linear::{
 			DoubleIntVal, IntLinearLessEqBounds, IntLinearLessEqBoundsImpl,
-			IntLinearLessEqImpBounds, saturate,
+			IntLinearLessEqImpBounds, LinearExplanation,
+			le_bounds::{CONFLICT, REIF},
+			saturate,
 		},
 	},
 	helpers::{
@@ -96,6 +98,7 @@ impl<const TRACK_MAX: bool>
 		vars: impl IntoIterator<Item = solver::View<IntVal>>,
 		max: impl Into<DoubleIntVal>,
 		reification: solver::View<bool>,
+		explanation: LinearExplanation,
 	) where
 		E: PostingActions + ?Sized,
 		solver::View<IntVal>: IntInspectionActions<E>,
@@ -104,11 +107,16 @@ impl<const TRACK_MAX: bool>
 		let reification = match reification.0 {
 			BoolView::Lit(r) => r,
 			BoolView::Const(true) => {
-				return IntLinearLessEqSlack::<_, _, TRACK_MAX>::post(solver, vars, max);
+				return IntLinearLessEqSlack::<_, _, TRACK_MAX>::post(
+					solver,
+					vars,
+					max,
+					explanation,
+				);
 			}
 			BoolView::Const(false) => return,
 		};
-		let inner = IntLinearLessEqImpBounds::build(solver, vars, max, reification);
+		let inner = IntLinearLessEqImpBounds::build(solver, vars, max, reification, explanation);
 		let prop = Self::new(solver, inner);
 		solver.add_propagator(Box::new(prop));
 	}
@@ -129,11 +137,12 @@ impl<const TRACK_MAX: bool>
 		solver: &mut E,
 		vars: impl IntoIterator<Item = solver::View<IntVal>>,
 		max: impl Into<DoubleIntVal>,
+		explanation: LinearExplanation,
 	) where
 		E: PostingActions + ?Sized,
 		solver::View<IntVal>: IntInspectionActions<E>,
 	{
-		let inner = IntLinearLessEqBounds::build(solver, vars, max, True);
+		let inner = IntLinearLessEqBounds::build(solver, vars, max, True, explanation);
 		let prop = Self::new(solver, inner);
 		solver.add_propagator(Box::new(prop));
 	}
@@ -334,11 +343,16 @@ where
 			return Ok(());
 		}
 
-		if TypeId::of::<BV>() != TypeId::of::<True>() && lb_sum > self.inner.max {
-			let inner = &self.inner;
-			inner.reification.fix(ctx, false, |ctx, reason| {
-				reason.extend(inner.terms.iter().map(|v| v.min_lit(ctx)));
-			})?;
+		if lb_sum > self.inner.max {
+			// The minima alone violate the constraint, explained as the inner
+			// propagator explains it.
+			return if TypeId::of::<BV>() == TypeId::of::<True>() {
+				Err(ctx.declare_conflict(|_, reason| reason.defer(CONFLICT)))
+			} else {
+				self.inner
+					.reification
+					.fix(ctx, false, |_, reason| reason.defer(REIF))
+			};
 		}
 		if r_val != Some(true) {
 			return Ok(());
@@ -357,7 +371,7 @@ mod tests {
 	use crate::{
 		IntSet, IntVal,
 		actions::IntInspectionActions,
-		constraints::int_linear::{IntLinearLessEqBounds, IntLinearLessEqSlack},
+		constraints::int_linear::{IntLinearLessEqBounds, IntLinearLessEqSlack, LinearExplanation},
 		solver::{IntLitMeaning, LiteralStrategy, Solver, View},
 	};
 
@@ -376,11 +390,16 @@ mod tests {
 			.new_int_decision(0..=10)
 			.order_literals(LiteralStrategy::Eager)
 			.view();
-		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, vec![a, b], 12);
+		IntLinearLessEqSlack::<_, _, true>::post(
+			&mut slv,
+			vec![a, b],
+			12,
+			LinearExplanation::Tight,
+		);
 		let _ = slv.propagate_next().unwrap();
 
-		// Dropping both maxima to 5 makes the sum of the maxima 10 <= 12, so the
-		// constraint can no longer be violated.
+		// Dropping both maxima to 5 makes the sum of the maxima 10 <= 12, so
+		// the constraint can no longer be violated.
 		slv.assign_int_lit(a, IntLitMeaning::Less(6));
 		slv.assign_int_lit(b, IntLitMeaning::Less(6));
 		assert!(!slv.propagator_enqueued(0));
@@ -411,9 +430,14 @@ mod tests {
 				.order_literals(LiteralStrategy::Eager)
 				.view();
 			if slack {
-				IntLinearLessEqSlack::<_, _, true>::post(&mut slv, vec![a, b], 8);
+				IntLinearLessEqSlack::<_, _, true>::post(
+					&mut slv,
+					vec![a, b],
+					8,
+					LinearExplanation::Tight,
+				);
 			} else {
-				IntLinearLessEqBounds::post(&mut slv, vec![a, b], 8);
+				IntLinearLessEqBounds::post(&mut slv, vec![a, b], 8, LinearExplanation::Tight);
 			}
 			let propagated = slv.propagate_next().unwrap();
 
@@ -442,7 +466,12 @@ mod tests {
 		// let anything be pruned.
 		let mut slv = Solver::default();
 		let t = bools(&mut slv, 3);
-		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, t.clone(), 10);
+		IntLinearLessEqSlack::<_, _, false>::post(
+			&mut slv,
+			t.clone(),
+			10,
+			LinearExplanation::Tight,
+		);
 		let _ = slv.propagate_next().unwrap();
 		slv.assign_int_lit(t[0], IntLitMeaning::Eq(1));
 		assert!(!slv.propagator_enqueued(0));
@@ -453,7 +482,7 @@ mod tests {
 		// the propagator has to fix the other two false.
 		let mut slv = Solver::default();
 		let t = bools(&mut slv, 3);
-		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, t.clone(), 1);
+		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, t.clone(), 1, LinearExplanation::Tight);
 		let _ = slv.propagate_next().unwrap();
 		slv.assign_int_lit(t[2], IntLitMeaning::Eq(0));
 		assert!(!slv.propagator_enqueued(0));
@@ -470,7 +499,12 @@ mod tests {
 			let b = slv.new_bool_decision();
 			let t = View::from(b) * -2 + 3;
 			let u = View::from(slv.new_bool_decision()) * 1;
-			IntLinearLessEqSlack::<_, _, false>::post(&mut slv, vec![t, u], 3);
+			IntLinearLessEqSlack::<_, _, false>::post(
+				&mut slv,
+				vec![t, u],
+				3,
+				LinearExplanation::Tight,
+			);
 			let _ = slv.propagate_next().unwrap();
 			slv.assign_int_lit(t, IntLitMeaning::Eq(if fixed { 1 } else { 3 }));
 			assert_eq!(slv.propagator_enqueued(0), enqueued, "b fixed {fixed}");
@@ -500,7 +534,7 @@ mod tests {
 		// declare the row entailed and lose that propagation.
 		let mut slv = Solver::default();
 		let t = bools(&mut slv, 3);
-		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1);
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1, LinearExplanation::Tight);
 		let _ = slv.propagate_next().unwrap();
 		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
 		assert!(!slv.propagator_enqueued(0));
@@ -514,7 +548,7 @@ mod tests {
 		// otherwise use up the slack, no longer schedules it.
 		let mut slv = Solver::default();
 		let t = bools(&mut slv, 3);
-		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1);
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1, LinearExplanation::Tight);
 		let _ = slv.propagate_next().unwrap();
 		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
 		slv.assign_int_lit(t[1], IntLitMeaning::Eq(0));
@@ -536,7 +570,12 @@ mod tests {
 			.new_int_decision(0..=2)
 			.order_literals(LiteralStrategy::Eager)
 			.view();
-		IntLinearLessEqSlack::<_, _, false>::post(&mut slv, vec![a, b], 100);
+		IntLinearLessEqSlack::<_, _, false>::post(
+			&mut slv,
+			vec![a, b],
+			100,
+			LinearExplanation::Tight,
+		);
 		// Run once so that the largest span is known.
 		let _ = slv.propagate_next().unwrap();
 		assert!(!slv.propagator_enqueued(0));
@@ -556,7 +595,12 @@ mod tests {
 			.new_int_decision(0..=10)
 			.order_literals(LiteralStrategy::Eager)
 			.view();
-		IntLinearLessEqSlack::<_, _, false>::post(&mut slv2, vec![x, y], 12);
+		IntLinearLessEqSlack::<_, _, false>::post(
+			&mut slv2,
+			vec![x, y],
+			12,
+			LinearExplanation::Tight,
+		);
 		let _ = slv2.propagate_next().unwrap();
 		assert!(!slv2.propagator_enqueued(0));
 		slv2.assign_int_lit(x, IntLitMeaning::GreaterEq(6));

@@ -248,6 +248,12 @@ pub struct Cli<'a> {
 	/// constraint is entailed.
 	#[arg(long, value_enum, value_name = "strategy", default_value_t = CliLinearScheduling::Eager, help_heading = CLI_SECTION_INIT)]
 	pub(crate) linear_scheduling: CliLinearScheduling,
+	/// How the bounds propagator of a linear constraint explains what it
+	/// infers: by the current minimum of every other term, or lifted, with
+	/// those minima weakened as far as the inference allows and the terms
+	/// that are not needed left out.
+	#[arg(long, value_enum, value_name = "strategy", default_value_t = CliLinearExplanation::Tight, help_heading = CLI_SECTION_INIT)]
+	pub(crate) linear_explanation: CliLinearExplanation,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -352,6 +358,16 @@ pub(crate) enum CliInjectivePropagation {
 	/// State the row as clauses over the equality literals of its terms, when
 	/// the packed term is narrow enough.
 	Clauses,
+}
+
+/// Explanations of the linear bounds propagators exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliLinearExplanation {
+	/// Explain an inference by the current minimum of every other term.
+	Tight,
+	/// Weaken those minima as far as the inference allows, and leave out the
+	/// terms that are not needed at all.
+	Lifted,
 }
 
 /// Scheduling of the linear bounds propagators exposed through the CLI.
@@ -478,6 +494,7 @@ impl<'a> Cli<'a> {
 			collect_min: self.collect_min,
 			injective: self.injective,
 			linear_scheduling: self.linear_scheduling,
+			linear_explanation: self.linear_explanation,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -543,6 +560,7 @@ impl Debug for Cli<'_> {
 			.field("collect_min", &self.collect_min)
 			.field("injective", &self.injective)
 			.field("linear_scheduling", &self.linear_scheduling)
+			.field("linear_explanation", &self.linear_explanation)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)

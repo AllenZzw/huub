@@ -37,7 +37,7 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	constraints::int_linear::LinearScheduling,
+	constraints::int_linear::{LinearExplanation, LinearScheduling},
 	lower::{
 		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringError,
 		PseudoBooleanEncoding, ReduceType,
@@ -59,8 +59,8 @@ pub use crate::cli::Cli;
 use crate::{
 	cli::{
 		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliInjectivePropagation,
-		CliLinearScheduling, CliPseudoBooleanEncoding, CliReduceType, CliSearchStrategy,
-		CliSearchTrigger,
+		CliLinearExplanation, CliLinearScheduling, CliPseudoBooleanEncoding, CliReduceType,
+		CliSearchStrategy, CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -163,6 +163,7 @@ impl<'a> Cli<'a> {
 			.collect_min(self.collect_min)
 			.injective(self.injective.into())
 			.linear_scheduling(self.linear_scheduling.into())
+			.linear_explanation(self.linear_explanation.into())
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -489,6 +490,15 @@ impl From<CliInjectivePropagation> for InjectivePropagation {
 	}
 }
 
+impl From<CliLinearExplanation> for LinearExplanation {
+	fn from(value: CliLinearExplanation) -> Self {
+		match value {
+			CliLinearExplanation::Tight => LinearExplanation::Tight,
+			CliLinearExplanation::Lifted => LinearExplanation::Lifted,
+		}
+	}
+}
+
 impl From<CliLinearScheduling> for LinearScheduling {
 	fn from(value: CliLinearScheduling) -> Self {
 		match value {
@@ -572,7 +582,7 @@ impl Display for SolutionWrap<'_> {
 #[cfg(test)]
 mod tests {
 	use huub::{
-		constraints::int_linear::LinearScheduling,
+		constraints::int_linear::{LinearExplanation, LinearScheduling},
 		lower::{
 			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
 			PseudoBooleanEncoding, ReduceType,
@@ -621,6 +631,10 @@ mod tests {
 		assert_eq!(
 			LinearScheduling::from(cli.linear_scheduling),
 			Lowerer::DEFAULT_LINEAR_SCHEDULING
+		);
+		assert_eq!(
+			LinearExplanation::from(cli.linear_explanation),
+			Lowerer::DEFAULT_LINEAR_EXPLANATION
 		);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);

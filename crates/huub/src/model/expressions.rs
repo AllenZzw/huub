@@ -33,7 +33,7 @@ use crate::{
 		int_abs::IntAbsBounds,
 		int_array_minimum::IntArrayMinimumBounds,
 		int_div::IntDivBounds,
-		int_linear::{IntLinear, LinComparator, LinearScheduling, Reification},
+		int_linear::{IntLinear, LinComparator, LinearExplanation, LinearScheduling, Reification},
 		int_mul::IntMulBounds,
 		int_no_overlap::IntNoOverlapSweep,
 		int_pow::IntPowBounds,
@@ -313,6 +313,7 @@ impl Model {
 		#[builder(setters(name = rhs_internal, vis = ""))] rhs: IntLinearExp,
 		#[builder(setters(name = reif_internal, vis = ""))] reif: Option<Reification>,
 		scheduling: Option<LinearScheduling>,
+		explanation: Option<LinearExplanation>,
 	) -> Result<(), Nogood<View<bool>>> {
 		// Subtract the RHS from the LHS to get a linear expression with a
 		// constant 0 on the RHS
@@ -386,6 +387,7 @@ impl Model {
 				reif,
 				comparator,
 				scheduling,
+				explanation,
 			})
 			.map(|_| ())
 		} else {
@@ -395,6 +397,7 @@ impl Model {
 				reif,
 				comparator,
 				scheduling,
+				explanation,
 			})
 			.map(|_| ())
 		}

@@ -374,7 +374,10 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
-		constraints::{int_linear::IntLinearLessEqBounds, int_unique::IntUniqueBounds},
+		constraints::{
+			int_linear::{IntLinearLessEqBounds, LinearExplanation},
+			int_unique::IntUniqueBounds,
+		},
 		solver::{LiteralStrategy, Solver},
 	};
 
@@ -500,7 +503,7 @@ mod tests {
 			.view();
 
 		IntUniqueBounds::post(&mut slv, vec![a, b, c]);
-		IntLinearLessEqBounds::post(&mut slv, vec![-a, -b, -c], -8);
+		IntLinearLessEqBounds::post(&mut slv, vec![-a, -b, -c], -8, LinearExplanation::Tight);
 		slv.assert_unsatisfiable();
 	}
 }

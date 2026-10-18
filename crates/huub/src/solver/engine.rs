@@ -915,7 +915,7 @@ impl EngineReason {
 	/// A `Small`/`Eager` reason is already stored in clausal form, so its
 	/// literals are directly emitted; a `Lazy` (conjunctive) reason is
 	/// recomputed by the propagator, directly negated using [`ReasonSink`].
-	fn explain(
+	pub(crate) fn explain(
 		self,
 		props: &mut [BoxedPropagator],
 		state: &mut State,

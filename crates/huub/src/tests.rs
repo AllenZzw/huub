@@ -7,8 +7,9 @@ use std::{
 use expect_test::{Expect, expect};
 use itertools::Itertools;
 use pindakaas::{
-	Lit as RawLit, propositional_logic::Formula,
-	solver::propagation::Propagator as ExternalPropagator,
+	Lit as RawLit,
+	propositional_logic::Formula,
+	solver::propagation::{ClauseBuilder, Propagator as ExternalPropagator},
 };
 use tracing_test::traced_test;
 
@@ -17,7 +18,7 @@ use crate::{
 	actions::IntDecisionActions,
 	constraints::{
 		Conflict,
-		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
+		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue, LinearExplanation},
 	},
 	lower::{
 		AtMostOneEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap, PseudoBooleanEncoding,
@@ -27,6 +28,7 @@ use crate::{
 		AnyView as SolverView, IntLitMeaning, LiteralStrategy, Solver, Status, Valuation, Value,
 		branchers::{DecisionSelection, DomainSelection, IntBrancher},
 		decision::Decision,
+		engine::EngineReason,
 		solving_context::SolvingContext,
 		view::{View, boolean::BoolView, integer::IntView},
 	},
@@ -160,6 +162,7 @@ fn test_duplicate_propagation() {
 			b * NonZero::new(2).unwrap(),
 		],
 		3,
+		LinearExplanation::Tight,
 	);
 	IntLinearNotEqValue::post(&mut slv, [a * NonZero::new(3).unwrap(), b], 3);
 	IntBrancher::new_in(
@@ -600,6 +603,9 @@ impl Solver {
 	/// returned literal list lets a test additionally assert *which* literals
 	/// were propagated. This method is intended to observe a propagator's
 	/// strength (which values it prunes) instead of the final solution set.
+	/// The reason of every propagated literal is registered, as the engine
+	/// does when it hands the literal to the SAT solver, so that
+	/// [`Solver::reason_clause`] can ask for its explanation.
 	///
 	/// Panics if the propagator queue is empty.
 	pub(crate) fn propagate_next(&mut self) -> Result<Vec<View<bool>>, Conflict<Decision<bool>>> {
@@ -609,10 +615,12 @@ impl Solver {
 			let mut ctx = SolvingContext::new(&mut actions, &mut engine.state);
 			ctx.run_next_propagator(&mut engine.propagators)?;
 		}
-		Ok(engine
-			.state
-			.propagation_queue
-			.drain(..)
+		let propagated = engine.state.propagation_queue.drain(..).collect_vec();
+		for p in &propagated {
+			engine.state.register_reason(p.lit, p.reason);
+		}
+		Ok(propagated
+			.into_iter()
 			.map(|p| Decision(p.lit).into())
 			.collect())
 	}
@@ -621,6 +629,55 @@ impl Solver {
 	/// scheduled to run.
 	pub(crate) fn propagator_enqueued(&self, prop: u32) -> bool {
 		self.engine.borrow().state.propagator_queue.info[prop as usize].enqueued
+	}
+
+	/// The clause that explains the literal `lit`, which a propagator
+	/// propagated through [`Solver::propagate_next`]: `lit` itself followed by
+	/// the negated reason literals, as the engine would hand it to the SAT
+	/// solver during conflict analysis.
+	///
+	/// Panics if `lit` is constant or was not propagated.
+	pub(crate) fn reason_clause(&mut self, lit: View<bool>) -> Vec<View<bool>> {
+		let BoolView::Lit(lit) = lit.0 else {
+			panic!("a constant literal has no reason")
+		};
+		let (_, mut engine) = self.as_parts_mut();
+		let engine = &mut *engine;
+		let reason = engine
+			.state
+			.reason_map
+			.get(&lit.0)
+			.copied()
+			.expect("the literal was not propagated");
+		if let EngineReason::Lazy { .. } = reason {
+			engine.state.trail.goto_assign_lit(lit.0);
+		}
+		let mut clause = Vec::new();
+		reason.explain(
+			&mut engine.propagators,
+			&mut engine.state,
+			lit.0,
+			ClauseBuilder::new(&mut clause),
+		);
+		clause.into_iter().map(|l| Decision(l).into()).collect()
+	}
+
+	/// The clause of `conflict`, which a propagator detected through
+	/// [`Solver::propagate_next`], as the engine would hand it to the SAT
+	/// solver: the subject, if any, followed by the negated reason literals.
+	pub(crate) fn conflict_clause(
+		&mut self,
+		conflict: &Conflict<Decision<bool>>,
+	) -> Vec<View<bool>> {
+		let (_, mut engine) = self.as_parts_mut();
+		let engine = &mut *engine;
+		let mut clause = Vec::new();
+		conflict.explain(
+			&mut engine.propagators,
+			&mut engine.state,
+			ClauseBuilder::new(&mut clause),
+		);
+		clause.into_iter().map(|l| Decision(l).into()).collect()
 	}
 }
 

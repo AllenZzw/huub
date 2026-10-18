@@ -258,6 +258,7 @@ where
 			rhs: 0,
 			reif: None,
 			scheduling: None,
+			explanation: None,
 		};
 		<_ as Constraint<E>>::to_solver(&lin, actions)
 	}
