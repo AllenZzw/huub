@@ -34,7 +34,10 @@ use crate::{
 		BoxedConstraint, BoxedPropagator, Constraint, NO_REASON, Nogood,
 		int_array_minimum::IntArrayMinimumBounds,
 		int_div::IntDivBounds,
-		int_linear::{IntEq, IntLinear, LinComparator, LinearExplanation, LinearScheduling},
+		int_linear::{
+			IntEq, IntLinear, LinComparator, LinearExplanation, LinearScheduling,
+			PseudoBooleanEngine, PseudoBooleanHybrid, PseudoBooleanPropagator,
+		},
 		int_mul::IntMulBounds,
 		int_pow::IntPowBounds,
 	},
@@ -278,6 +281,15 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// constraints that do not choose for themselves.
 	#[builder(default = Lowerer::DEFAULT_LINEAR_SCHEDULING)]
 	linear_scheduling: LinearScheduling,
+	/// The rule by which the pseudo-Boolean engine chooses, per row, between
+	/// counting and watching, under [`PseudoBooleanPropagator::Hybrid`].
+	#[builder(default = Lowerer::DEFAULT_PB_HYBRID)]
+	pb_hybrid: PseudoBooleanHybrid,
+	/// The propagator that the plain Boolean linear rows which are not stated
+	/// as clauses are given: the bounds propagator, one per row, or the
+	/// pseudo-Boolean engine that holds all of them.
+	#[builder(default = Lowerer::DEFAULT_PB_PROPAGATOR)]
+	pb_propagator: PseudoBooleanPropagator,
 	/// The number of preprocessing rounds in the SAT solver
 	#[builder(default = Lowerer::DEFAULT_PREPROCESSING)]
 	preprocessing: usize,
@@ -413,6 +425,14 @@ pub struct LoweringContext<'a> {
 	/// The number of clauses that counting networks may still be stated in,
 	/// drawn down by [`LoweringContext::spend_count_clauses`].
 	count_budget: usize,
+	/// The pseudo-Boolean engine that gathers the plain Boolean linear rows
+	/// the lowering gives it, once a first row has been given.
+	///
+	/// One engine holds every such row, and a [`LoweringActions`] object can
+	/// post a propagator but cannot borrow a posted one back to add a row to
+	/// it, so the rows are gathered here while the constraints are lowered and
+	/// the engine is posted once, after the last of them.
+	pb_engine: Option<PseudoBooleanEngine>,
 	/// The state of the trailed values in the source [`Model`] object.
 	trail: &'a [[u8; 8]],
 }
@@ -496,6 +516,12 @@ pub(crate) struct LoweringOptions {
 	/// When the bounds propagator of a linear constraint is scheduled, for the
 	/// constraints that do not choose for themselves.
 	pub(crate) linear_scheduling: LinearScheduling,
+	/// The rule by which the pseudo-Boolean engine chooses, per row, between
+	/// counting and watching, under [`PseudoBooleanPropagator::Hybrid`].
+	pub(crate) pb_hybrid: PseudoBooleanHybrid,
+	/// The propagator that the plain Boolean linear rows which are not stated
+	/// as clauses are given.
+	pub(crate) pb_propagator: PseudoBooleanPropagator,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -884,6 +910,20 @@ impl Lowerer {
 	/// slack-based strategies filter those runs and are opt-in until the
 	/// sweep that compares them is read.
 	pub const DEFAULT_LINEAR_SCHEDULING: LinearScheduling = LinearScheduling::Eager;
+	/// The default value when [`pb_hybrid`](Lowerer::pb_hybrid) is not
+	/// explicitly set.
+	///
+	/// RoundingSat's rule with `p = 0.7`, given in per mille: a row is watched
+	/// when the prefix of coefficients that certifies it holds at most three
+	/// tenths of its literals.
+	pub const DEFAULT_PB_HYBRID: PseudoBooleanHybrid = PseudoBooleanHybrid::Prefix(700);
+	/// The default value when [`pb_propagator`](Lowerer::pb_propagator) is not
+	/// explicitly set.
+	///
+	/// The bounds propagator is the baseline the pseudo-Boolean engine is
+	/// measured against; the engine stays opt-in until that measurement says
+	/// otherwise.
+	pub const DEFAULT_PB_PROPAGATOR: PseudoBooleanPropagator = PseudoBooleanPropagator::Bounds;
 	/// The default value when [`preprocessing`](Lowerer::preprocessing) is not
 	/// explicitly set.
 	pub const DEFAULT_PREPROCESSING: usize = 0;
@@ -1005,6 +1045,8 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			int_eager_limit: complete.int_eager_limit,
 			linear_explanation: complete.linear_explanation,
 			linear_scheduling: complete.linear_scheduling,
+			pb_hybrid: complete.pb_hybrid,
+			pb_propagator: complete.pb_propagator,
 			preprocessing: complete.preprocessing,
 			preprocessing_light: complete.preprocessing_light,
 			probing: complete.probing,
@@ -1083,6 +1125,8 @@ impl LowererComplete<&mut Model> {
 			int_eager_limit,
 			linear_explanation,
 			linear_scheduling,
+			pb_hybrid,
+			pb_propagator,
 			preprocessing,
 			preprocessing_light,
 			probing,
@@ -1182,6 +1226,8 @@ impl LowererComplete<&mut Model> {
 				injective,
 				linear_explanation,
 				linear_scheduling,
+				pb_hybrid,
+				pb_propagator,
 			},
 		);
 		let lowered = model
@@ -1189,10 +1235,11 @@ impl LowererComplete<&mut Model> {
 			.iter()
 			.flatten()
 			.try_for_each(|c| c.to_solver(&mut ctx));
+		ctx.post_pb_engine();
 		// Instrumentation; delete with
 		// [`census`](crate::constraints::int_linear::census). Run before the
-		// error is propagated, so an unsatisfiable model still leaves a complete
-		// census behind.
+		// error is propagated, so an unsatisfiable model still leaves a
+		// complete census behind.
 		crate::constraints::int_linear::census::flush();
 		lowered?;
 
@@ -1351,6 +1398,7 @@ impl<'a> LoweringContext<'a> {
 			map,
 			error: None,
 			count_budget: options.count_budget,
+			pb_engine: None,
 			trail,
 		}
 	}
@@ -1378,6 +1426,61 @@ impl<'a> LoweringContext<'a> {
 	/// Boolean view rather than as a full integer decision.
 	pub fn new_int_decision(&mut self, domain: impl Into<IntSet>) -> solver::View<IntVal> {
 		self.slv.new_int_decision(domain.into())
+	}
+
+	/// The rule by which the pseudo-Boolean engine chooses, per row, between
+	/// counting and watching, under [`PseudoBooleanPropagator::Hybrid`].
+	pub(crate) fn pb_hybrid(&self) -> PseudoBooleanHybrid {
+		self.options.pb_hybrid
+	}
+
+	/// The propagator that the plain Boolean linear rows which are not stated
+	/// as clauses are given.
+	pub(crate) fn pb_propagator(&self) -> PseudoBooleanPropagator {
+		self.options.pb_propagator
+	}
+
+	/// Give the pseudo-Boolean engine the row `Σ aᵢ·ℓᵢ ⋈ k` over the literals
+	/// and positive coefficients `terms`, with `comparator` either `<=` or
+	/// `=`, explained as `explanation` says.
+	///
+	/// The engine is created on the first row, as
+	/// [`pb_propagator`](Self::pb_propagator) and
+	/// [`pb_hybrid`](Self::pb_hybrid) say, and posted by
+	/// [`Self::post_pb_engine`] once every constraint has been lowered.
+	///
+	/// # Panics
+	///
+	/// Panics if `comparator` is `!=`, which the engine does not hold, or if
+	/// the row is one that [`PseudoBooleanEngine::add_le_row`] refuses.
+	pub(crate) fn pb_row(
+		&mut self,
+		terms: &[(solver::Decision<bool>, IntVal)],
+		k: IntVal,
+		comparator: LinComparator,
+		explanation: LinearExplanation,
+	) {
+		if self.pb_engine.is_none() {
+			let (mode, hybrid) = (self.pb_propagator(), self.pb_hybrid());
+			let engine = PseudoBooleanEngine::new(self, mode, hybrid);
+			self.pb_engine = Some(engine);
+		}
+		let engine = self.pb_engine.as_mut().unwrap();
+		match comparator {
+			LinComparator::LessEq => engine.add_le_row(terms, k, explanation),
+			LinComparator::Equal => engine.add_eq_row(terms, k, explanation),
+			LinComparator::NotEqual => {
+				unreachable!("the pseudo-Boolean engine holds no `!=` row")
+			}
+		}
+	}
+
+	/// Post the pseudo-Boolean engine, if a row was given to it, so that it
+	/// holds every row given since the context was created.
+	pub(crate) fn post_pb_engine(&mut self) {
+		if let Some(engine) = self.pb_engine.take() {
+			let _ = self.slv.add_propagator(Box::new(engine));
+		}
 	}
 
 	/// Map a [`model::View`] to its corresponding [`solver::View`].

@@ -8,8 +8,9 @@
 //! repeat; `crate::tests::solver_backed_defaults` asserts that the two agree.
 
 use std::{
+	error::Error,
 	ffi::OsString,
-	fmt::{self, Debug, Write},
+	fmt::{self, Debug, Display, Write},
 	io,
 	path::PathBuf,
 	time::Duration,
@@ -254,6 +255,21 @@ pub struct Cli<'a> {
 	/// that are not needed left out.
 	#[arg(long, value_enum, value_name = "strategy", default_value_t = CliLinearExplanation::Tight, help_heading = CLI_SECTION_INIT)]
 	pub(crate) linear_explanation: CliLinearExplanation,
+	/// Which propagator holds the plain Boolean linear constraints that are
+	/// not stated as clauses: the bounds propagator of every linear
+	/// constraint, one per row, or the pseudo-Boolean engine that holds all of
+	/// them, with every row counting, every row watched, or the choice made per
+	/// row by the rule of `--pb-hybrid`.
+	#[arg(long, value_enum, value_name = "propagator", default_value_t = CliPseudoBooleanPropagator::Bounds, help_heading = CLI_SECTION_INIT)]
+	pub(crate) pb_propagator: CliPseudoBooleanPropagator,
+	/// The rule by which the pseudo-Boolean engine chooses, per row, between
+	/// counting and watching under `--pb-propagator hybrid`. `prefix:<p>`
+	/// watches a row when the prefix of coefficients that certifies it holds
+	/// at most a fraction `1 - p` of its literals, with `p` a decimal between
+	/// 0 and 1; `additive:<c>` counts a row when its largest coefficient
+	/// exceeds its second largest by at least the non-negative integer `c`.
+	#[arg(long, value_name = "rule", value_parser = parse_pb_hybrid, default_value = "prefix:0.7", help_heading = CLI_SECTION_INIT)]
+	pub(crate) pb_hybrid: CliPseudoBooleanHybrid,
 	/// Maximum domain size for eagerly creating order literals.
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
@@ -393,6 +409,33 @@ pub(crate) enum CliPseudoBooleanEncoding {
 	Gmto,
 }
 
+/// Rules of the pseudo-Boolean engine for choosing, per row, between counting
+/// and watching, exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CliPseudoBooleanHybrid {
+	/// Watch a row when the prefix of coefficients that certifies it holds at
+	/// most a fraction `1 - p` of its literals, with `p` given in per mille.
+	Prefix(u32),
+	/// Count a row when its largest coefficient exceeds its second largest by
+	/// at least the given amount.
+	Additive(i64),
+}
+
+/// Propagators for the plain Boolean linear constraints exposed through the
+/// CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliPseudoBooleanPropagator {
+	/// The bounds propagator of every linear constraint, one per row.
+	Bounds,
+	/// The pseudo-Boolean engine, with every row counting.
+	Counting,
+	/// The pseudo-Boolean engine, with every row watched.
+	Watched,
+	/// The pseudo-Boolean engine, choosing per row by the rule of
+	/// `--pb-hybrid`.
+	Hybrid,
+}
+
 /// Clause-database reduction target functions exposed through the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CliReduceType {
@@ -431,6 +474,17 @@ pub(crate) enum CliSearchTrigger {
 	Restarts,
 }
 
+/// Reasons for which a value of the `--pb-hybrid` flag is refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PbHybridParseError {
+	/// The amount after `additive:` is not a non-negative integer.
+	InvalidAdditive(String),
+	/// The fraction after `prefix:` is not a decimal between 0 and 1.
+	InvalidPrefix(String),
+	/// The value names neither of the two rules.
+	UnknownRule(String),
+}
+
 /// Build the styled examples block shown after the generated help output.
 fn cli_examples() -> StyledStr {
 	let styles = Styles::default();
@@ -455,6 +509,28 @@ fn cli_examples() -> StyledStr {
 /// Create the default stdout writer for the CLI.
 fn default_stdout<'a>() -> Box<dyn io::Write + 'a> {
 	Box::new(io::stdout())
+}
+
+/// Parse the rule of the `--pb-hybrid` flag, `prefix:<p>` with the decimal
+/// `p` rounded to per mille or `additive:<c>`.
+fn parse_pb_hybrid(s: &str) -> Result<CliPseudoBooleanHybrid, PbHybridParseError> {
+	if let Some(fraction) = s.strip_prefix("prefix:") {
+		let p: f64 = fraction
+			.parse()
+			.ok()
+			.filter(|p| (0.0..=1.0).contains(p))
+			.ok_or_else(|| PbHybridParseError::InvalidPrefix(fraction.to_owned()))?;
+		Ok(CliPseudoBooleanHybrid::Prefix((p * 1000.0).round() as u32))
+	} else if let Some(amount) = s.strip_prefix("additive:") {
+		let c: i64 = amount
+			.parse()
+			.ok()
+			.filter(|c| *c >= 0)
+			.ok_or_else(|| PbHybridParseError::InvalidAdditive(amount.to_owned()))?;
+		Ok(CliPseudoBooleanHybrid::Additive(c))
+	} else {
+		Err(PbHybridParseError::UnknownRule(s.to_owned()))
+	}
 }
 
 /// Parse time duration for the time limit flag.
@@ -495,6 +571,8 @@ impl<'a> Cli<'a> {
 			injective: self.injective,
 			linear_scheduling: self.linear_scheduling,
 			linear_explanation: self.linear_explanation,
+			pb_propagator: self.pb_propagator,
+			pb_hybrid: self.pb_hybrid,
 			int_eager_limit: self.int_eager_limit,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
@@ -561,6 +639,8 @@ impl Debug for Cli<'_> {
 			.field("injective", &self.injective)
 			.field("linear_scheduling", &self.linear_scheduling)
 			.field("linear_explanation", &self.linear_explanation)
+			.field("pb_propagator", &self.pb_propagator)
+			.field("pb_hybrid", &self.pb_hybrid)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
 			.field("search_strategy", &self.search_strategy)
@@ -573,13 +653,34 @@ impl Debug for Cli<'_> {
 	}
 }
 
+impl Display for PbHybridParseError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			PbHybridParseError::InvalidAdditive(amount) => write!(
+				f,
+				"invalid amount '{amount}' for 'additive', expected a non-negative integer"
+			),
+			PbHybridParseError::InvalidPrefix(fraction) => write!(
+				f,
+				"invalid fraction '{fraction}' for 'prefix', expected a decimal between 0 and 1"
+			),
+			PbHybridParseError::UnknownRule(rule) => write!(
+				f,
+				"unknown rule '{rule}', expected 'prefix:<p>' or 'additive:<c>'"
+			),
+		}
+	}
+}
+
+impl Error for PbHybridParseError {}
+
 #[cfg(test)]
 mod tests {
 	use std::{path::PathBuf, time::Duration};
 
 	use clap::ColorChoice;
 
-	use crate::cli::{Cli, CliReduceType};
+	use crate::cli::{Cli, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType};
 
 	#[test]
 	fn bool_args() {
@@ -662,6 +763,38 @@ mod tests {
 		assert_eq!(cli.path, PathBuf::from("-a-o"));
 		assert!(!cli.all_optimal);
 		assert!(!cli.all_solutions);
+	}
+
+	#[test]
+	fn pb_args() {
+		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
+		assert_eq!(cli.pb_propagator, CliPseudoBooleanPropagator::Bounds);
+		assert_eq!(cli.pb_hybrid, CliPseudoBooleanHybrid::Prefix(700));
+
+		let cli = Cli::try_parse_from([
+			"huub",
+			"--pb-propagator",
+			"watched",
+			"--pb-hybrid",
+			"prefix:0.7",
+			"instance.fzn.json",
+		])
+		.unwrap();
+		assert_eq!(cli.pb_propagator, CliPseudoBooleanPropagator::Watched);
+		assert_eq!(cli.pb_hybrid, CliPseudoBooleanHybrid::Prefix(700));
+
+		let cli = Cli::try_parse_from(["huub", "--pb-hybrid", "additive:3", "instance.fzn.json"])
+			.unwrap();
+		assert_eq!(cli.pb_hybrid, CliPseudoBooleanHybrid::Additive(3));
+	}
+
+	#[test]
+	fn pb_hybrid_errors() {
+		for value in ["bogus", "prefix:1.5", "additive:-1"] {
+			let err = Cli::try_parse_from(["huub", "--pb-hybrid", value, "instance.fzn.json"])
+				.unwrap_err();
+			assert!(err.to_string().contains(value), "{err}");
+		}
 	}
 
 	#[test]

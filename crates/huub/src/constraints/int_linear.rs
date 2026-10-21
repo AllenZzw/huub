@@ -19,9 +19,10 @@
 //!    are re-exported here: [`IntLinearLessEqBounds`] (bounds consistency for
 //!    `≤`), [`IntLinearLessEqSlack`] (the same inference, scheduled by the
 //!    slack of the constraint), [`IntLinearNotEqValue`] (value consistency for
-//!    `≠`), together with their reified variants, and
-//!    [`IntLinearInjectiveBounds`] and [`IntLinearInjectiveDomain`] for the
-//!    injective row.
+//!    `≠`), together with their reified variants, [`IntLinearInjectiveBounds`]
+//!    and [`IntLinearInjectiveDomain`] for the injective row, and the
+//!    crate-private `PseudoBooleanEngine`, the one propagator that holds every
+//!    plain Boolean row the lowering is configured to give it (`pb`).
 //!
 //! `census` is instrumentation that records which arm each row took.
 
@@ -32,6 +33,7 @@ mod injective;
 mod le_bounds;
 mod le_slack;
 mod ne_value;
+mod pb;
 mod shape;
 mod unique;
 
@@ -40,13 +42,14 @@ use std::num::NonZero;
 use itertools::{Either, Itertools};
 use pindakaas::propositional_logic::Formula;
 
-pub(crate) use crate::constraints::int_linear::unique::IntEq;
 pub use crate::constraints::int_linear::{
 	injective::{IntLinearInjectiveBounds, IntLinearInjectiveDomain},
 	le_bounds::{IntLinearLessEqBounds, IntLinearLessEqBoundsImpl, IntLinearLessEqImpBounds},
 	le_slack::{IntLinearLessEqImpSlack, IntLinearLessEqSlack, IntLinearLessEqSlackImpl},
 	ne_value::{IntLinearNotEqImpValue, IntLinearNotEqValue, IntLinearNotEqValueImpl},
+	pb::{PseudoBooleanHybrid, PseudoBooleanPropagator},
 };
+pub(crate) use crate::constraints::int_linear::{pb::PseudoBooleanEngine, unique::IntEq};
 use crate::{
 	DeepClone, IntVal,
 	actions::{
@@ -865,12 +868,13 @@ mod tests {
 
 	use crate::{
 		IntSet, IntVal,
+		actions::BoolSimplificationActions,
 		constraints::int_linear::{
-			DoubleIntVal, LinComparator, LinearExplanation, LinearScheduling, NormalizedRhs, gcd,
-			normalize_rhs,
+			DoubleIntVal, LinComparator, LinearExplanation, LinearScheduling, NormalizedRhs,
+			PseudoBooleanEngine, PseudoBooleanPropagator, gcd, normalize_rhs,
 		},
 		model::{Model, view::View},
-		solver::Solver,
+		solver::{self, Solver},
 	};
 
 	#[test]
@@ -922,6 +926,108 @@ mod tests {
 				propagators[0]
 			);
 		}
+	}
+
+	/// A row that repeats a decision has no normal form, and stays on the
+	/// bounds propagator when two of its decisions were unified.
+	#[test]
+	#[traced_test]
+	fn pb_engine_refuses_repeated_decision() {
+		let mut slv: Solver = Solver::default();
+		let d = slv.new_bool_decision();
+		let twice = [solver::View::<bool>::from(d) * 1; 2];
+		assert_eq!(PseudoBooleanEngine::normal_form(&twice, 1), None);
+
+		// `x + y + z <= 1` is an at-most-one row, which the engine takes unless
+		// `x` and `y` are the same decision.
+		let mut prb = Model::default();
+		let x = prb.new_bool_decision();
+		let y = prb.new_bool_decision();
+		let z = prb.new_bool_decision();
+		x.unify(&mut prb, y).unwrap();
+		prb.linear(x * 1 + y * 1 + z * 1).le(1).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.pb_propagator(PseudoBooleanPropagator::Counting)
+			.to_solver()
+			.unwrap();
+		let propagators = propagator_names(&slv);
+		assert_eq!(propagators.len(), 1, "{propagators:?}");
+		assert!(propagators[0].contains("Bounds"), "{propagators:?}");
+	}
+
+	/// The plain Boolean rows share one engine, posted last, while the bounds
+	/// propagator is posted per row, and a `!=` row keeps its own propagator
+	/// either way.
+	#[test]
+	#[traced_test]
+	fn pb_propagator_posts_one_engine() {
+		for (option, expected, count) in [
+			(PseudoBooleanPropagator::Bounds, "Bounds", 2),
+			(PseudoBooleanPropagator::Counting, "PseudoBooleanEngine", 1),
+		] {
+			let mut prb = Model::default();
+			let x = prb.new_bool_decision();
+			let y = prb.new_bool_decision();
+			let z = prb.new_bool_decision();
+			prb.linear(x * 2 + y * 1 + z * 1).le(2).post().unwrap();
+			prb.linear(x * 1 + y * 1 + z * 1).ne(1).post().unwrap();
+			prb.linear(x * 1 + y * 1 + z * 1).le(1).post().unwrap();
+			let (slv, _): (Solver, _) = prb.lower().pb_propagator(option).to_solver().unwrap();
+			let propagators = propagator_names(&slv);
+			let rows = propagators.iter().filter(|p| p.contains(expected)).count();
+			let not_eq = propagators.iter().filter(|p| p.contains("NotEq")).count();
+			assert_eq!(propagators.len(), count + 1, "{option:?}: {propagators:?}");
+			assert_eq!(rows, count, "{option:?}: {propagators:?}");
+			assert_eq!(not_eq, 1, "{option:?}: {propagators:?}");
+			assert!(
+				propagators.last().unwrap().contains(expected),
+				"{option:?}: {propagators:?}"
+			);
+		}
+	}
+
+	/// The propagator the plain Boolean rows are given must not change what is
+	/// inferred, so every setting has to admit the same solutions.
+	#[test]
+	#[traced_test]
+	fn pb_propagator_preserves_solutions() {
+		for option in [
+			PseudoBooleanPropagator::Bounds,
+			PseudoBooleanPropagator::Counting,
+			PseudoBooleanPropagator::Watched,
+			PseudoBooleanPropagator::Hybrid,
+		] {
+			let mut prb = Model::default();
+			let x = prb.new_bool_decision();
+			let y = prb.new_bool_decision();
+			let z = prb.new_bool_decision();
+			let w = prb.new_bool_decision();
+			prb.linear(x * 2 + y * 1 + z * 1).le(2).post().unwrap();
+			prb.linear(x * 1 + y * 1 + w * 1).eq(1).post().unwrap();
+			let (mut slv, map): (Solver, _) =
+				prb.lower().pb_propagator(option).to_solver().unwrap();
+			let vars = [x, y, z, w].map(|v| map.get(&mut slv, v));
+			slv.expect_solutions(
+				&vars,
+				expect![[r#"
+    false, false, false, true
+    false, false, true, true
+    false, true, false, false
+    false, true, true, false
+    true, false, false, false"#]],
+			);
+		}
+	}
+
+	/// The `Debug` names of the propagators of `slv`, in posting order.
+	fn propagator_names(slv: &Solver) -> Vec<String> {
+		slv.engine
+			.borrow()
+			.propagators
+			.iter()
+			.map(|p| format!("{p:?}"))
+			.collect_vec()
 	}
 
 	/// The scheduling strategy must not change what the propagator infers, only
@@ -1161,8 +1267,8 @@ mod tests {
 	#[test]
 	#[traced_test]
 	fn test_linear_eq_indivisible_reified() {
-		// A reification of the same constraint must be false, and must leave the
-		// terms themselves unconstrained.
+		// A reification of the same constraint must be false, and must leave
+		// the terms themselves unconstrained.
 		let mut prb = Model::default();
 		let a = prb.new_bool_decision();
 		let b = prb.new_bool_decision();
@@ -1203,8 +1309,8 @@ mod tests {
 	#[test]
 	#[traced_test]
 	fn test_linear_le_common_divisor() {
-		// Dividing by two rounds the bound down to `a + b + c <= 2`, which forbids
-		// exactly the assignment that makes the original sum six.
+		// Dividing by two rounds the bound down to `a + b + c <= 2`, which
+		// forbids exactly the assignment that makes the original sum six.
 		let mut prb = Model::default();
 		let a = prb.new_bool_decision();
 		let b = prb.new_bool_decision();
@@ -1266,10 +1372,10 @@ mod tests {
 		use LinComparator::{Equal, LessEq, NotEqual};
 
 		// `3(x + 1) + 6y ⋈ 20`: the terms carry a total offset of three and a
-		// common divisor of three, leaving `c = 17`. The offset has to reach the
-		// right-hand side before the divisibility is read off it — on the
-		// coefficients alone `20 mod 3 = 2` would give the right answer here for
-		// the wrong reason.
+		// common divisor of three, leaving `c = 17`. The offset has to reach
+		// the right-hand side before the divisibility is read off it — on the
+		// coefficients alone `20 mod 3 = 2` would give the right answer here
+		// for the wrong reason.
 		assert_eq!(normalize_rhs(20, 3, 3, Equal), NormalizedRhs::Inconsistent);
 		assert_eq!(normalize_rhs(20, 3, 3, NotEqual), NormalizedRhs::Tautology);
 		// `⌊17/3⌋ = 5`.
@@ -1302,8 +1408,8 @@ mod tests {
 		//
 		// The fold cannot be observed from outside: an offset shifts a view's
 		// bounds consistently, so the propagator accepts the same assignments
-		// either way. This pins the equivalence, and [`test_normalize_rhs`] pins
-		// the arithmetic that the fold actually performs.
+		// either way. This pins the equivalence, and [`test_normalize_rhs`]
+		// pins the arithmetic that the fold actually performs.
 		let mut prb = Model::default();
 		let x = prb.new_int_decision(0..=5);
 		let y = prb.new_int_decision(0..=5);

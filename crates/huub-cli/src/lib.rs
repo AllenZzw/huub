@@ -37,7 +37,9 @@ use std::{
 
 use flatzinc_serde::{FlatZinc, Literal, Method, NamedRef, Variable, helpers::ArcKey};
 use huub::{
-	constraints::int_linear::{LinearExplanation, LinearScheduling},
+	constraints::int_linear::{
+		LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
+	},
 	lower::{
 		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringError,
 		PseudoBooleanEncoding, ReduceType,
@@ -59,8 +61,9 @@ pub use crate::cli::Cli;
 use crate::{
 	cli::{
 		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliInjectivePropagation,
-		CliLinearExplanation, CliLinearScheduling, CliPseudoBooleanEncoding, CliReduceType,
-		CliSearchStrategy, CliSearchTrigger,
+		CliLinearExplanation, CliLinearScheduling, CliPseudoBooleanEncoding,
+		CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType, CliSearchStrategy,
+		CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -164,6 +167,8 @@ impl<'a> Cli<'a> {
 			.injective(self.injective.into())
 			.linear_scheduling(self.linear_scheduling.into())
 			.linear_explanation(self.linear_explanation.into())
+			.pb_propagator(self.pb_propagator.into())
+			.pb_hybrid(self.pb_hybrid.into())
 			.int_eager_limit(self.int_eager_limit)
 			.preprocessing(self.cadical.preprocessing)
 			.conditioning(self.cadical.conditioning)
@@ -432,11 +437,19 @@ impl<'a> Cli<'a> {
 				("restarts", &stats.restarts),
 				("peakDepth", &stats.peak_depth),
 				("cpPropagatorCalls", &stats.cp_propagator_calls),
+			];
+			// The line is printed only when the engine is in use, so that the
+			// output under the default propagator stays unchanged.
+			if self.pb_propagator != CliPseudoBooleanPropagator::Bounds {
+				block.push(("watchVisits", &stats.pb_watch_visits));
+			}
+			let tail: [(&str, &dyn Debug); 4] = [
 				("satSearchDirectives", &stats.sat_search_directives),
 				("userSearchDirectives", &stats.user_search_directives),
 				("eagerLiterals", &stats.eager_literals),
 				("lazyLiterals", &stats.lazy_literals),
 			];
+			block.extend(tail);
 			if let Some(objective) = &obj_val {
 				block.push(("internalObjective", objective));
 			}
@@ -518,6 +531,26 @@ impl From<CliPseudoBooleanEncoding> for PseudoBooleanEncoding {
 	}
 }
 
+impl From<CliPseudoBooleanHybrid> for PseudoBooleanHybrid {
+	fn from(value: CliPseudoBooleanHybrid) -> Self {
+		match value {
+			CliPseudoBooleanHybrid::Prefix(per_mille) => PseudoBooleanHybrid::Prefix(per_mille),
+			CliPseudoBooleanHybrid::Additive(amount) => PseudoBooleanHybrid::Additive(amount),
+		}
+	}
+}
+
+impl From<CliPseudoBooleanPropagator> for PseudoBooleanPropagator {
+	fn from(value: CliPseudoBooleanPropagator) -> Self {
+		match value {
+			CliPseudoBooleanPropagator::Bounds => PseudoBooleanPropagator::Bounds,
+			CliPseudoBooleanPropagator::Counting => PseudoBooleanPropagator::Counting,
+			CliPseudoBooleanPropagator::Watched => PseudoBooleanPropagator::Watched,
+			CliPseudoBooleanPropagator::Hybrid => PseudoBooleanPropagator::Hybrid,
+		}
+	}
+}
+
 impl From<CliReduceType> for ReduceType {
 	fn from(value: CliReduceType) -> Self {
 		match value {
@@ -582,7 +615,9 @@ impl Display for SolutionWrap<'_> {
 #[cfg(test)]
 mod tests {
 	use huub::{
-		constraints::int_linear::{LinearExplanation, LinearScheduling},
+		constraints::int_linear::{
+			LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
+		},
 		lower::{
 			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
 			PseudoBooleanEncoding, ReduceType,
@@ -635,6 +670,14 @@ mod tests {
 		assert_eq!(
 			LinearExplanation::from(cli.linear_explanation),
 			Lowerer::DEFAULT_LINEAR_EXPLANATION
+		);
+		assert_eq!(
+			PseudoBooleanPropagator::from(cli.pb_propagator),
+			Lowerer::DEFAULT_PB_PROPAGATOR
+		);
+		assert_eq!(
+			PseudoBooleanHybrid::from(cli.pb_hybrid),
+			Lowerer::DEFAULT_PB_HYBRID
 		);
 		assert_eq!(cli.int_eager_limit, Lowerer::DEFAULT_INT_EAGER_LIMIT);
 		assert_eq!(cli.restart, Lowerer::DEFAULT_RESTART);

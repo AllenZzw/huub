@@ -7,8 +7,9 @@
 //! [`injective`]), then the all-Boolean shapes that [`bool_shape`] names and
 //! the `encode` submodule states as clauses, then the count of literals into a
 //! decision, and everything else. [`lower_normalized`] records the shape in
-//! the census, offers the row to the one arm that encodes that shape, and
-//! posts the propagators when the arm declines it.
+//! the census, offers the row to the one arm that encodes that shape, then a
+//! plain Boolean row to the pseudo-Boolean engine when the lowering is
+//! configured with it, and posts the propagators when both decline it.
 //!
 //! [`unique`]: crate::constraints::int_linear::unique
 //! [`injective`]: crate::constraints::int_linear::injective
@@ -18,7 +19,8 @@ use itertools::Itertools;
 use crate::{
 	IntVal,
 	constraints::int_linear::{
-		DoubleIntVal, LinComparator, LinearPropagation, census,
+		DoubleIntVal, LinComparator, LinearExplanation, LinearPropagation, PseudoBooleanEngine,
+		PseudoBooleanPropagator, census,
 		encode::{Reified, encode_bool_count, encode_bool_shape},
 		injective::{InjectiveRoles, injective_ternary, lower_injective},
 		le_bounds::post_less_eq,
@@ -367,11 +369,21 @@ pub(crate) fn lower_normalized(
 
 	// Each arm states the row as clauses, or as the propagator of its own,
 	// when the level and the limits admit it, and reports whether it did. A
-	// row its arm declines is posted as propagators like any other.
+	// row its arm declines is posted as propagators like any other, except a
+	// plain Boolean row, which is offered to the pseudo-Boolean engine first.
 	let reif = Reified::new(r, full_reif);
 	let taken = match shape {
 		LinearShape::Bool { shape, k } => {
 			encode_bool_shape(slv, &terms, shape, k, comparator, rhs, reif)?
+				|| offer_to_pb_engine(
+					slv,
+					&terms,
+					shape,
+					comparator,
+					rhs,
+					r.is_some(),
+					propagation.explanation,
+				)
 		}
 		LinearShape::BoolCount { lits, term, rhs } => {
 			encode_bool_count(slv, &lits, term, rhs, comparator, reif)?
@@ -387,6 +399,44 @@ pub(crate) fn lower_normalized(
 	}
 	post_propagators(slv, terms, comparator, rhs, r, full_reif, propagation);
 	Ok(())
+}
+
+/// Offer a Boolean row of shape `shape` to the pseudo-Boolean engine, and
+/// report whether it took it.
+///
+/// The engine holds the plain rows of the shapes that need search, under `<=`
+/// and `=`, when the lowering is configured with it rather than with the
+/// bounds propagator. A reified row, a `!=` row, and a shape that is settled
+/// without search stay with their propagators, as does a row whose normal
+/// form the engine refuses because it repeats a variable or leaves the range
+/// of a coefficient.
+fn offer_to_pb_engine(
+	slv: &mut LoweringContext<'_>,
+	terms: &[solver::View<IntVal>],
+	shape: BoolShape,
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	reified: bool,
+	explanation: LinearExplanation,
+) -> bool {
+	if slv.pb_propagator() == PseudoBooleanPropagator::Bounds
+		|| reified
+		|| comparator == LinComparator::NotEqual
+		|| !matches!(
+			shape,
+			BoolShape::AtMostOne
+				| BoolShape::ExactlyOne
+				| BoolShape::AllButOne
+				| BoolShape::Cardinality
+				| BoolShape::PseudoBoolean
+		) {
+		return false;
+	}
+	let Some((row, k)) = PseudoBooleanEngine::normal_form(terms, rhs) else {
+		return false;
+	};
+	slv.pb_row(&row, k, comparator, explanation);
+	true
 }
 
 /// Post the propagators that enforce a normalized row, as its comparator and

@@ -51,7 +51,7 @@ use crate::{
 		IntInspectionActions, PostingActions, PropagationActions, PropagationContext,
 		ReasoningContext, ReasoningEngine, Trailed, TrailingActions,
 	},
-	constraints::{BoxedPropagator, Nogood, Propagator},
+	constraints::{BoxedPropagator, Nogood, Propagator, int_linear::PseudoBooleanEngine},
 	helpers::bytes::Bytes,
 	solver::{
 		branchers::BoxedBrancher,
@@ -327,6 +327,9 @@ pub struct SolverStatistics {
 	pub eager_literals: u64,
 	/// Number of lazily created SAT literals to represent decision variables
 	pub lazy_literals: u64,
+	/// Number of visits of the entries of watched rows by the pseudo-Boolean
+	/// engine, which is zero when no engine is posted.
+	pub pb_watch_visits: u64,
 }
 
 /// Result of a solving attempt.
@@ -1456,7 +1459,18 @@ impl<Sat: ExternalPropagation> Solver<Sat> {
 
 	/// Access the solver statistics for the search process up to this point.
 	pub fn solver_statistics(&self) -> SolverStatistics {
-		let cp_stats = &self.engine.borrow().state.statistics;
+		let engine = self.engine.borrow();
+		let cp_stats = &engine.state.statistics;
+		// The engine keeps its own count of the watch entries it visited.
+		let pb_watch_visits = engine
+			.propagators
+			.iter()
+			.filter_map(|p| {
+				let propagator: &dyn Any = &**p;
+				propagator.downcast_ref::<PseudoBooleanEngine>()
+			})
+			.map(PseudoBooleanEngine::watch_visits)
+			.sum();
 		SolverStatistics {
 			conflicts: cp_stats.conflicts,
 			sat_search_directives: cp_stats.sat_search_directives,
@@ -1466,6 +1480,7 @@ impl<Sat: ExternalPropagation> Solver<Sat> {
 			user_search_directives: cp_stats.user_search_directives,
 			eager_literals: cp_stats.eager_literals,
 			lazy_literals: cp_stats.lazy_literals,
+			pb_watch_visits,
 		}
 	}
 
@@ -1724,6 +1739,7 @@ impl AddAssign for SolverStatistics {
 		self.user_search_directives += other.user_search_directives;
 		self.eager_literals = self.eager_literals.max(other.eager_literals);
 		self.lazy_literals = self.lazy_literals.max(other.lazy_literals);
+		self.pb_watch_visits += other.pb_watch_visits;
 	}
 }
 

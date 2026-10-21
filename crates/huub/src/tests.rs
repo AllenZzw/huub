@@ -556,6 +556,18 @@ impl Solver {
 		ExternalPropagator::notify_assignment(&mut *engine, &[lit.0]);
 	}
 
+	/// Backtrack the engine to the decision level `level`, as the SAT solver
+	/// does after a conflict: the assignments and trailed values of the levels
+	/// above it are undone, the propagator queue is emptied, and the
+	/// propagators that asked for it are advised of the backtrack.
+	///
+	/// The reasons of the undone literals are no longer valid, so
+	/// [`Solver::reason_clause`] must not be asked for them afterwards.
+	pub(crate) fn backtrack_to(&mut self, level: usize) {
+		let (_, mut engine) = self.as_parts_mut();
+		ExternalPropagator::notify_backtrack(&mut *engine, level, false);
+	}
+
 	pub(crate) fn expect_solutions<V>(mut self, vars: &[V], expected: Expect)
 	where
 		V: Clone + Into<SolverView> + Valuation,
@@ -589,6 +601,15 @@ impl Solver {
 			})
 		);
 		expected.assert_eq(&solns);
+	}
+
+	/// Open a new decision level in the engine, as the SAT solver does before
+	/// it makes a decision, so that [`Solver::backtrack_to`] can return to the
+	/// current state. Every propagated literal must have been drained with
+	/// [`Solver::propagate_next`] first.
+	pub(crate) fn new_decision_level(&mut self) {
+		let (_, mut engine) = self.as_parts_mut();
+		ExternalPropagator::notify_new_decision_level(&mut *engine);
 	}
 
 	/// Pop the next propagator from the queue and run it exactly once at the
@@ -660,6 +681,28 @@ impl Solver {
 			ClauseBuilder::new(&mut clause),
 		);
 		clause.into_iter().map(|l| Decision(l).into()).collect()
+	}
+
+	/// The sorted solutions over `vars`, or none when the solver proves that
+	/// there is none.
+	pub(crate) fn solutions<V>(mut self, vars: &[V]) -> Vec<Vec<V::Val>>
+	where
+		V: Clone + Into<SolverView> + Valuation,
+		V::Val: Ord,
+	{
+		let mut solns: Vec<Vec<V::Val>> = Vec::new();
+		let status = self
+			.solve()
+			.all_solutions(vars.iter().map(|v| v.clone().into()))
+			.collect_solutions_in(vars.to_vec(), &mut solns)
+			.satisfy();
+		assert!(
+			status == Status::Complete || (status == Status::Unsatisfiable && solns.is_empty()),
+			"enumeration ended {status:?} with {} solutions",
+			solns.len()
+		);
+		solns.sort();
+		solns
 	}
 
 	/// The clause of `conflict`, which a propagator detected through
