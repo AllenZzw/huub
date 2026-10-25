@@ -9,7 +9,7 @@ use itertools::Itertools;
 
 use crate::{
 	constraints::int_linear::encode::{Forward, compared},
-	lower::{LoweringContext, LoweringError},
+	lower::{CardinalityEncoding, LoweringContext, LoweringError},
 	solver,
 };
 
@@ -48,48 +48,62 @@ pub(crate) fn at_most_decision(
 	Ok(())
 }
 
-/// Encode that at most `k` literals in `lits` hold, using a cardinality
-/// network.
+/// Encode that at most `k` literals in `lits` hold, with the cardinality
+/// encoding `encoding`.
 ///
-/// The network's outputs are the greatest of the literals sorted greatest
-/// first, so its `k`th output holds exactly when `k + 1` literals do, and
-/// refusing that output is the constraint. A cardinality network is a sorting
-/// network that never sorts further than that output has to be read from.
+/// Every encoding raises an output for the literals that hold and refuses the
+/// output that stands for `k + 1` of them, so refusing it is the constraint.
+/// [`CardinalityEncoding::Network`] is a sorting network that never sorts
+/// further than that output has to be read from.
 ///
-/// Only one direction of the network is stated: the literals force the outputs
-/// up and nothing forces them down, so an output is refused only where the
-/// literals raise it, and no clause needs to read an input back off an output.
+/// Only one direction is stated: the literals force the outputs up and nothing
+/// forces them down, so an output is refused only where the literals raise it,
+/// and no clause needs to read an input back off an output.
 ///
-/// Only that refusal is conditional on the reification. The rest of the network
-/// defines its outputs from its inputs, and raising every output satisfies all
-/// of it, so stating it unconditionally constrains no literal.
+/// Only that refusal is conditional on the reification. The rest defines
+/// outputs from inputs, and raising every output satisfies all of it, so
+/// stating it unconditionally constrains no literal.
 pub(crate) fn at_most_k(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	k: usize,
+	encoding: CardinalityEncoding,
 	reif: Forward,
 ) -> Result<(), LoweringError> {
 	if k >= lits.len() {
 		return Ok(());
 	}
-	let run = counted(slv, lits, k, false)?;
-	slv.add_clause(reif.clause([!run[k]]))
+	let refused = match encoding {
+		CardinalityEncoding::Network => counted(slv, lits, k, false)?[k],
+		CardinalityEncoding::Sorting => sorting(slv, lits)?[k],
+		CardinalityEncoding::Totalizer => totalizer(slv, lits, k + 1)?[k],
+	};
+	slv.add_clause(reif.clause([!refused]))
 }
 
 /// An upper bound on the clauses that [`at_most_k`] states over `n` literals
 /// with the bound `k`, without building any of them.
 ///
 /// The network is the one [`counted`] builds to read position `k`, at three
-/// clauses per comparator, and the reading is one clause. It is a bound rather
-/// than a count because the padding and the constant folding of the merges
-/// only ever remove comparators.
-pub(crate) fn clauses(n: usize, k: usize) -> usize {
+/// clauses per comparator, the sorter is the full network over `n` rounded up
+/// to a power of two, and the totalizer is priced over its tree. The reading is
+/// one clause. It is a bound rather than a count because the padding and the
+/// folding of constants and unit clauses only ever remove clauses.
+pub(crate) fn clauses(n: usize, k: usize, encoding: CardinalityEncoding) -> usize {
 	if k >= n {
 		return 0;
 	}
-	comparators(n, (k + 1).next_power_of_two())
-		.saturating_mul(3)
-		.saturating_add(1)
+	let defined = match encoding {
+		CardinalityEncoding::Network => {
+			comparators(n, (k + 1).next_power_of_two()).saturating_mul(3)
+		}
+		CardinalityEncoding::Sorting => {
+			let width = n.next_power_of_two();
+			comparators(width, width).saturating_mul(3)
+		}
+		CardinalityEncoding::Totalizer => totalizer_clauses(n, k + 1).1,
+	};
+	defined.saturating_add(1)
 }
 
 /// The comparators that [`counted`] spends sorting `n` literals in blocks of
@@ -122,10 +136,10 @@ fn counted(
 	exact: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	// The literals are taken in blocks just wide enough to read the position
-	// off, each sorted in full, and the blocks are then folded together. A merge
-	// keeps only as many outputs as a block is wide, which is sound because the
-	// `i`th greatest of the whole lies at position `i` or earlier within
-	// whichever block it came from, and `i` never reaches the width.
+	// off, each sorted in full, and the blocks are then folded together. A
+	// merge keeps only as many outputs as a block is wide, which is sound
+	// because the `i`th greatest of the whole lies at position `i` or earlier
+	// within whichever block it came from, and `i` never reaches the width.
 	//
 	// The width is a power of two so that every merge joins two runs of equal
 	// length, and the last block is padded with literals that cannot hold,
@@ -285,15 +299,83 @@ fn sorted(
 	merged(slv, &left, &right, exact)
 }
 
+/// The literals of `lits`, padded to a power of two with literals that cannot
+/// hold, sorted greatest first in full.
+fn sorting(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	let mut padded = lits.to_vec();
+	padded.resize(lits.len().next_power_of_two(), false.into());
+	sorted(slv, &padded, false)
+}
+
+/// The unary counter of `lits` by a balanced tree of totalizer nodes, whose
+/// `i`th output is raised by any `i + 1` of the literals, kept to `cap`
+/// outputs.
+///
+/// A node joins the counters of its halves: `l_i` and `r_j` raise the output
+/// for `i + j`, and each half raises the output of its own count, where an
+/// output past `cap` is the last one. `cap` is at least one.
+fn totalizer(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	cap: usize,
+) -> Result<Vec<solver::View<bool>>, LoweringError> {
+	if let &[lit] = lits {
+		return Ok(vec![lit]);
+	}
+	let (left, right) = lits.split_at(lits.len() / 2);
+	let left = totalizer(slv, left, cap)?;
+	let right = totalizer(slv, right, cap)?;
+	let out = slv.new_bool_decisions((left.len() + right.len()).min(cap));
+	for i in 0..=left.len() {
+		for j in 0..=right.len() {
+			if i + j == 0 {
+				continue;
+			}
+			let inputs = [
+				i.checked_sub(1).map(|i| !left[i]),
+				j.checked_sub(1).map(|j| !right[j]),
+			];
+			let target = out[(i + j).min(cap) - 1];
+			slv.add_clause(inputs.into_iter().flatten().chain([target]))?;
+		}
+	}
+	Ok(out)
+}
+
+/// The outputs and an upper bound on the clauses of [`totalizer`] over `n`
+/// literals kept to `cap` outputs.
+fn totalizer_clauses(n: usize, cap: usize) -> (usize, usize) {
+	if n == 1 {
+		return (1, 0);
+	}
+	let half = n / 2;
+	let ((left, left_clauses), (right, right_clauses)) = (
+		totalizer_clauses(half, cap),
+		totalizer_clauses(n - half, cap),
+	);
+	let node = (left + 1).saturating_mul(right + 1) - 1;
+	(
+		(left + right).min(cap),
+		left_clauses
+			.saturating_add(right_clauses)
+			.saturating_add(node),
+	)
+}
+
 #[cfg(test)]
 mod tests {
-	use expect_test::expect;
+	use expect_test::{Expect, expect};
 	use itertools::Itertools;
 
 	use crate::{
 		IntVal,
 		constraints::int_linear::encode::{at_most_k_clauses, cardinality::decision_clauses},
-		lower::EncodeLevel,
+		lower::{
+			AtMostOneEncoding, CardinalityEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding,
+		},
 		model::{Model, deserialize::AnyView as ModelView},
 		solver::{Solver, Status},
 		tests::sum_of,
@@ -413,9 +495,9 @@ mod tests {
 						.to_solver()
 						.unwrap();
 					let stated = slv.init_statistics().clauses;
-					let priced = at_most_k_clauses(n, k)
+					let priced = at_most_k_clauses(n, k, Lowerer::DEFAULT_ENCODE_CARD)
 						+ if equality {
-							at_most_k_clauses(n, n - k)
+							at_most_k_clauses(n, n - k, Lowerer::DEFAULT_ENCODE_CARD)
 						} else {
 							0
 						};
@@ -428,6 +510,162 @@ mod tests {
 			}
 		}
 		assert!(exact > 0, "the bound is never the count itself");
+	}
+
+	const EXPECTED_PLAIN: Expect = expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]];
+	const EXPECTED_REIFIED: Expect = expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, false, true, true, true
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, false, true
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]];
+
+	/// The clauses lowering states for `n` literals bounded at `k` with
+	/// `encoding`.
+	fn stated(n: usize, k: usize, encoding: CardinalityEncoding) -> usize {
+		stated_row(n, k, encoding, false)
+	}
+
+	/// As [`stated`], for an equality row when `equality` is set.
+	fn stated_row(n: usize, k: usize, encoding: CardinalityEncoding, equality: bool) -> usize {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(n);
+		let k = IntVal::try_from(k).unwrap();
+		if equality {
+			prb.linear(sum_of(&lits)).eq(k).post().unwrap();
+		} else {
+			prb.linear(sum_of(&lits)).le(k).post().unwrap();
+		}
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Cardinality)
+			.encode_card(encoding)
+			.to_solver()
+			.unwrap();
+		slv.init_statistics().clauses
+	}
+
+	/// A bound below the literals at most four wide, plain and half reified.
+	fn expect_encoded(encoding: CardinalityEncoding, reified: bool, expected: Expect) {
+		let mut prb = Model::default();
+		let mut vars = prb.new_bool_decisions(4);
+		let sum = vars[0] * 1 + vars[1] * 1 + vars[2] * 1 + vars[3] * 1;
+		if reified {
+			let r = prb.new_bool_decision();
+			vars.push(r);
+			prb.linear(sum).le(2).implied_by(r).post().unwrap();
+		} else {
+			prb.linear(sum).le(2).post().unwrap();
+		}
+		prb.expect_solutions_encoded_with(
+			&vars,
+			EncodeLevel::Cardinality,
+			AtMostOneEncoding::Ladder,
+			encoding,
+			PseudoBooleanEncoding::Gte,
+			expected,
+		);
+	}
+
+	#[test]
+	fn test_encode_cardinality_sorting() {
+		expect_encoded(CardinalityEncoding::Sorting, false, EXPECTED_PLAIN);
+	}
+
+	#[test]
+	fn test_encode_cardinality_sorting_half_reified() {
+		expect_encoded(CardinalityEncoding::Sorting, true, EXPECTED_REIFIED);
+	}
+
+	#[test]
+	fn test_encode_cardinality_totalizer() {
+		expect_encoded(CardinalityEncoding::Totalizer, false, EXPECTED_PLAIN);
+	}
+
+	#[test]
+	fn test_encode_cardinality_totalizer_half_reified() {
+		expect_encoded(CardinalityEncoding::Totalizer, true, EXPECTED_REIFIED);
+	}
+
+	/// A bound of one is an at-most-one shape and never reaches the cardinality
+	/// encodings, so the bounds start at two.
+	#[test]
+	fn test_cardinality_new_encodings_priced_as_a_bound() {
+		for encoding in [CardinalityEncoding::Sorting, CardinalityEncoding::Totalizer] {
+			for n in 2..=6 {
+				for k in 2..n {
+					let priced = at_most_k_clauses(n, k, encoding);
+					let stated = stated(n, k, encoding);
+					assert!(
+						priced >= stated,
+						"{encoding:?}, n = {n}, k = {k}: {priced} under {stated}"
+					);
+				}
+			}
+		}
+	}
+
+	/// An equality row is priced as the bound plus the bound on the negated
+	/// literals, the sum encode.rs uses.
+	#[test]
+	fn test_cardinality_new_encodings_priced_as_an_equality() {
+		for encoding in [CardinalityEncoding::Sorting, CardinalityEncoding::Totalizer] {
+			for n in 3..=6 {
+				for k in 2..n - 1 {
+					let priced =
+						at_most_k_clauses(n, k, encoding) + at_most_k_clauses(n, n - k, encoding);
+					let stated = stated_row(n, k, encoding, true);
+					assert!(
+						priced >= stated,
+						"{encoding:?}, n = {n}, k = {k}: {priced} under {stated}"
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn test_cardinality_network_states_no_more_than_sorting() {
+		for (n, k) in [(8, 2), (8, 3), (16, 3)] {
+			assert!(
+				stated(n, k, CardinalityEncoding::Network)
+					<= stated(n, k, CardinalityEncoding::Sorting),
+				"n = {n}, k = {k}"
+			);
+		}
 	}
 
 	/// Every count into a decision that fits in a small enumeration, checked

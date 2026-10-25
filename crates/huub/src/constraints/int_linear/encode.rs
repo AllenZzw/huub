@@ -333,6 +333,7 @@ pub(crate) fn encode_bool_shape(
 	let encoding = slv.encode_level() >= EncodeLevel::Clause;
 	let one_of = slv.encode_level() >= EncodeLevel::AtMostOne;
 	let amo = slv.encode_amo();
+	let card = slv.encode_card();
 	match shape {
 		BoolShape::AllFalse => {
 			if encoding {
@@ -429,9 +430,9 @@ pub(crate) fn encode_bool_shape(
 			// An equality is two networks, one over the literals and one over
 			// their negations, and is priced as both.
 			let clauses = |k: usize| {
-				at_most_k_clauses(n, k)
+				at_most_k_clauses(n, k, card)
 					+ if equality {
-						at_most_k_clauses(n, n - k)
+						at_most_k_clauses(n, n - k, card)
 					} else {
 						0
 					}
@@ -444,9 +445,9 @@ pub(crate) fn encode_bool_shape(
 				let lits = bool_lits(terms);
 				if equality {
 					let rest = lits.iter().map(|&l| !l).collect_vec();
-					at_most_k(slv, &rest, n - k, fwd)?;
+					at_most_k(slv, &rest, n - k, card, fwd)?;
 				}
-				at_most_k(slv, &lits, k, fwd)?;
+				at_most_k(slv, &lits, k, card, fwd)?;
 				return Ok(true);
 			}
 		}
@@ -658,7 +659,7 @@ mod tests {
 		constraints::int_linear::encode::{
 			at_most_k_clauses, at_most_weighted_clauses, count_reading,
 		},
-		lower::{EncodeLevel, PseudoBooleanEncoding},
+		lower::{EncodeLevel, Lowerer, PseudoBooleanEncoding},
 		model::Model,
 		solver::Solver,
 		tests::sum_of,
@@ -816,7 +817,7 @@ mod tests {
 			}
 			propagators(prb, EncodeLevel::Cardinality, limits)
 		};
-		let one = at_most_k_clauses(6, 3);
+		let one = at_most_k_clauses(6, 3, Lowerer::DEFAULT_ENCODE_CARD);
 		assert_eq!(cardinality(false, (None, Some(50), None)), 0);
 		assert_eq!(cardinality(false, (None, Some(49), None)), 1);
 		assert_eq!(cardinality(true, (None, Some(49), None)), 2);

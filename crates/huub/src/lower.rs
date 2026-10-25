@@ -82,6 +82,26 @@ pub enum AtMostOneEncoding {
 	Product,
 }
 
+/// The clausal encoding that a cardinality constraint with a constant bound is
+/// stated with, once [`EncodeLevel::Cardinality`] asks for it to be encoded at
+/// all.
+///
+/// All encodings state the forward direction only, so the choice changes the
+/// size of the formula and what the SAT solver can learn over it, but never
+/// the solutions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CardinalityEncoding {
+	/// The odd-even merge sorting network, cut to the output that is read.
+	Network,
+	/// The full odd-even merge sorting network, read at the position of the
+	/// bound.
+	Sorting,
+	/// The totalizer: a balanced tree of unary counters whose outputs are cut
+	/// just past the bound.
+	Totalizer,
+}
+
 /// Whether the Boolean terms of a linear constraint that share a coefficient
 /// are gathered into a sum decision before the constraint is lowered.
 ///
@@ -240,6 +260,11 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// [`encode`](Lowerer::encode) asks for it to be encoded.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_AMO)]
 	encode_amo: AtMostOneEncoding,
+	/// The encoding that cardinality constraints with a constant bound are
+	/// stated with, when [`encode`](Lowerer::encode) asks for them to be
+	/// encoded.
+	#[builder(default = Lowerer::DEFAULT_ENCODE_CARD)]
+	encode_card: CardinalityEncoding,
 	/// Whether a count of Boolean terms into an integer decision is stated as
 	/// one cardinality network read in both directions, rather than left to
 	/// its propagators.
@@ -496,6 +521,8 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode: EncodeLevel,
 	/// The encoding that the at-most-one family is stated with.
 	pub(crate) encode_amo: AtMostOneEncoding,
+	/// The encoding that cardinality constraints are stated with.
+	pub(crate) encode_card: CardinalityEncoding,
 	/// Whether a count of Boolean terms into an integer decision is stated as
 	/// a cardinality network.
 	pub(crate) encode_count: bool,
@@ -862,6 +889,9 @@ impl Lowerer {
 	/// The default value when [`encode_amo`](Lowerer::encode_amo) is not
 	/// explicitly set.
 	pub const DEFAULT_ENCODE_AMO: AtMostOneEncoding = AtMostOneEncoding::Ladder;
+	/// The default value when [`encode_card`](Lowerer::encode_card) is not
+	/// explicitly set.
+	pub const DEFAULT_ENCODE_CARD: CardinalityEncoding = CardinalityEncoding::Network;
 	/// The default value when [`encode_count`](Lowerer::encode_count) is not
 	/// explicitly set.
 	///
@@ -1035,6 +1065,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			count_budget: complete.count_budget,
 			encode: complete.encode,
 			encode_amo: complete.encode_amo,
+			encode_card: complete.encode_card,
 			encode_count: complete.encode_count,
 			encode_max_clauses: complete.encode_max_clauses,
 			encode_max_ratio: complete.encode_max_ratio,
@@ -1115,6 +1146,7 @@ impl LowererComplete<&mut Model> {
 			count_budget,
 			encode,
 			encode_amo,
+			encode_card,
 			encode_count,
 			encode_max_clauses,
 			encode_max_ratio,
@@ -1218,6 +1250,7 @@ impl LowererComplete<&mut Model> {
 				count_budget,
 				encode,
 				encode_amo,
+				encode_card,
 				encode_count,
 				encode_max_clauses,
 				encode_max_ratio,
@@ -1327,6 +1360,11 @@ impl<'a> LoweringContext<'a> {
 	/// The encoding that the at-most-one family is stated with.
 	pub(crate) fn encode_amo(&self) -> AtMostOneEncoding {
 		self.options.encode_amo
+	}
+
+	/// The encoding that cardinality constraints are stated with.
+	pub(crate) fn encode_card(&self) -> CardinalityEncoding {
+		self.options.encode_card
 	}
 
 	/// Whether a count of Boolean terms into an integer decision is stated as

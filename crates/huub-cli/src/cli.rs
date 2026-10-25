@@ -199,6 +199,10 @@ pub struct Cli<'a> {
 	/// reaches the level that encodes it.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliAtMostOneEncoding::Ladder, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_amo: CliAtMostOneEncoding,
+	/// State a cardinality constraint with the given encoding, once
+	/// `--encode` reaches the level that encodes it.
+	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliCardinalityEncoding::Network, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_card: CliCardinalityEncoding,
 	/// State pseudo-Boolean constraints with the given encoding, once
 	/// `--encode` reaches the level that encodes them.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliPseudoBooleanEncoding::Gte, help_heading = CLI_SECTION_INIT)]
@@ -321,6 +325,17 @@ pub(crate) enum CliAtMostOneEncoding {
 	/// The literals on a grid, with the constraint stated over its rows and
 	/// its columns.
 	Product,
+}
+
+/// Cardinality encodings exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliCardinalityEncoding {
+	/// An odd-even merge sorting network cut to the output that is read.
+	Network,
+	/// A full odd-even merge sorting network, read at one output.
+	Sorting,
+	/// A tree of unary counters, with outputs cut just above the bound.
+	Totalizer,
 }
 
 /// Rules for gathering like terms exposed through the CLI.
@@ -560,6 +575,7 @@ impl<'a> Cli<'a> {
 			no_trace_target: self.no_trace_target,
 			encode: self.encode,
 			encode_amo: self.encode_amo,
+			encode_card: self.encode_card,
 			encode_pb: self.encode_pb,
 			encode_count: self.encode_count,
 			encode_max_terms: self.encode_max_terms,
@@ -628,6 +644,7 @@ impl Debug for Cli<'_> {
 			.field("no_trace_target", &self.no_trace_target)
 			.field("encode", &self.encode)
 			.field("encode_amo", &self.encode_amo)
+			.field("encode_card", &self.encode_card)
 			.field("encode_pb", &self.encode_pb)
 			.field("encode_count", &self.encode_count)
 			.field("encode_max_terms", &self.encode_max_terms)

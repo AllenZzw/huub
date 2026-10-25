@@ -21,7 +21,8 @@ use crate::{
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue, LinearExplanation},
 	},
 	lower::{
-		AtMostOneEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap, PseudoBooleanEncoding,
+		AtMostOneEncoding, CardinalityEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap,
+		PseudoBooleanEncoding,
 	},
 	model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp},
 	solver::{
@@ -427,6 +428,31 @@ impl Model {
 		self.expect_solutions(vars, expected);
 	}
 
+	/// [`Model::expect_solutions_encoded`] with every family stated by the
+	/// given encoding, at `level`.
+	pub(crate) fn expect_solutions_encoded_with<V: Into<ModelView> + Clone>(
+		self,
+		vars: &[V],
+		level: EncodeLevel,
+		amo: AtMostOneEncoding,
+		card: CardinalityEncoding,
+		pb: PseudoBooleanEncoding,
+		expected: Expect,
+	) {
+		assert_eq!(
+			self.solutions_lowered_with(
+				vars,
+				EncodeLevel::None,
+				Lowerer::DEFAULT_ENCODE_AMO,
+				Lowerer::DEFAULT_ENCODE_CARD,
+				Lowerer::DEFAULT_ENCODE_PB
+			),
+			self.solutions_lowered_with(vars, level, amo, card, pb),
+			"the encoding at {level:?} by {amo:?}, {card:?}, and {pb:?} does not have the solutions of the propagators"
+		);
+		self.expect_solutions(vars, expected);
+	}
+
 	/// [`Model::expect_solutions_encoded`] at the pseudo-Boolean level, with
 	/// the weighted shapes stated by `pb`.
 	pub(crate) fn expect_solutions_encoded_pb<V: Into<ModelView> + Clone>(
@@ -463,11 +489,25 @@ impl Model {
 		amo: AtMostOneEncoding,
 		pb: PseudoBooleanEncoding,
 	) -> Vec<Vec<Value>> {
+		self.solutions_lowered_with(vars, level, amo, Lowerer::DEFAULT_ENCODE_CARD, pb)
+	}
+
+	/// [`Model::solutions_lowered`] with the cardinality shapes stated by
+	/// `card`.
+	fn solutions_lowered_with<V: Into<ModelView> + Clone>(
+		&self,
+		vars: &[V],
+		level: EncodeLevel,
+		amo: AtMostOneEncoding,
+		card: CardinalityEncoding,
+		pb: PseudoBooleanEncoding,
+	) -> Vec<Vec<Value>> {
 		let lowered = self
 			.clone()
 			.lower()
 			.encode(level)
 			.encode_amo(amo)
+			.encode_card(card)
 			.encode_pb(pb)
 			.to_solver();
 		Self::solutions_of(lowered, vars)

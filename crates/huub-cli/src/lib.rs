@@ -41,8 +41,8 @@ use huub::{
 		LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
 	},
 	lower::{
-		AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, LoweringError,
-		PseudoBooleanEncoding, ReduceType,
+		AtMostOneEncoding, CardinalityEncoding, CollectTerms, EncodeLevel, InjectivePropagation,
+		LoweringError, PseudoBooleanEncoding, ReduceType,
 	},
 	model::deserialize::{
 		Goal,
@@ -60,10 +60,10 @@ use tracing::{subscriber::set_default, warn};
 pub use crate::cli::Cli;
 use crate::{
 	cli::{
-		CliAtMostOneEncoding, CliCollectTerms, CliEncodeLevel, CliInjectivePropagation,
-		CliLinearExplanation, CliLinearScheduling, CliPseudoBooleanEncoding,
-		CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType, CliSearchStrategy,
-		CliSearchTrigger,
+		CliAtMostOneEncoding, CliCardinalityEncoding, CliCollectTerms, CliEncodeLevel,
+		CliInjectivePropagation, CliLinearExplanation, CliLinearScheduling,
+		CliPseudoBooleanEncoding, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator,
+		CliReduceType, CliSearchStrategy, CliSearchTrigger,
 	},
 	trace::ReverseMap,
 };
@@ -107,6 +107,16 @@ impl From<CliAtMostOneEncoding> for AtMostOneEncoding {
 		match value {
 			CliAtMostOneEncoding::Ladder => AtMostOneEncoding::Ladder,
 			CliAtMostOneEncoding::Product => AtMostOneEncoding::Product,
+		}
+	}
+}
+
+impl From<CliCardinalityEncoding> for CardinalityEncoding {
+	fn from(value: CliCardinalityEncoding) -> Self {
+		match value {
+			CliCardinalityEncoding::Network => CardinalityEncoding::Network,
+			CliCardinalityEncoding::Sorting => CardinalityEncoding::Sorting,
+			CliCardinalityEncoding::Totalizer => CardinalityEncoding::Totalizer,
 		}
 	}
 }
@@ -156,6 +166,7 @@ impl<'a> Cli<'a> {
 			.lower()
 			.encode(self.encode.into())
 			.encode_amo(self.encode_amo.into())
+			.encode_card(self.encode_card.into())
 			.encode_pb(self.encode_pb.into())
 			.encode_count(self.encode_count)
 			.maybe_encode_max_terms(self.encode_max_terms)
@@ -619,8 +630,8 @@ mod tests {
 			LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
 		},
 		lower::{
-			AtMostOneEncoding, CollectTerms, EncodeLevel, InjectivePropagation, Lowerer,
-			PseudoBooleanEncoding, ReduceType,
+			AtMostOneEncoding, CardinalityEncoding, CollectTerms, EncodeLevel,
+			InjectivePropagation, Lowerer, PseudoBooleanEncoding, ReduceType,
 		},
 	};
 
@@ -644,6 +655,10 @@ mod tests {
 		assert_eq!(
 			AtMostOneEncoding::from(cli.encode_amo),
 			Lowerer::DEFAULT_ENCODE_AMO
+		);
+		assert_eq!(
+			CardinalityEncoding::from(cli.encode_card),
+			Lowerer::DEFAULT_ENCODE_CARD
 		);
 		assert_eq!(
 			PseudoBooleanEncoding::from(cli.encode_pb),
