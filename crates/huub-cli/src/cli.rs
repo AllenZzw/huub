@@ -325,6 +325,9 @@ pub(crate) enum CliAtMostOneEncoding {
 	/// The literals on a grid, with the constraint stated over its rows and
 	/// its columns.
 	Product,
+	/// The binary encoding, with one auxiliary decision per bit of a literal's
+	/// index.
+	Bitwise,
 }
 
 /// Cardinality encodings exposed through the CLI.

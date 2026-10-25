@@ -1,7 +1,8 @@
 //! Encodings of the at-most-one and exactly-one constraints.
 //!
-//! Both constraints are stated with the ladder or with the product encoding,
-//! chosen by the [`AtMostOneEncoding`] that the lowering was configured with.
+//! Both constraints are stated with the ladder, the product, or the bitwise
+//! encoding, chosen by the [`AtMostOneEncoding`] that the lowering was
+//! configured with.
 
 use std::iter;
 
@@ -22,6 +23,7 @@ pub(crate) fn at_most_one(
 	match encoding {
 		AtMostOneEncoding::Ladder => ladder(slv, lits, false, reif),
 		AtMostOneEncoding::Product => product(slv, lits, false, reif),
+		AtMostOneEncoding::Bitwise => bitwise(slv, lits, false, reif),
 	}
 }
 
@@ -35,6 +37,7 @@ pub(crate) fn clauses(n: usize, encoding: AtMostOneEncoding, exactly: bool) -> u
 	let ladder = |n: usize, exactly: bool| 4 * n + if exactly { 2 } else { 0 };
 	match encoding {
 		AtMostOneEncoding::Ladder => ladder(n, exactly),
+		AtMostOneEncoding::Bitwise => n * bits(n) + usize::from(exactly),
 		AtMostOneEncoding::Product if n == 0 => ladder(n, exactly),
 		AtMostOneEncoding::Product => {
 			let (rows, cols) = grid(n);
@@ -57,7 +60,45 @@ pub(crate) fn exactly_one(
 	match encoding {
 		AtMostOneEncoding::Ladder => ladder(slv, lits, true, reif),
 		AtMostOneEncoding::Product => product(slv, lits, true, reif),
+		AtMostOneEncoding::Bitwise => bitwise(slv, lits, true, reif),
 	}
+}
+
+/// The number of bits that tell `n` literals apart, which is `ceil(log2 n)`.
+fn bits(n: usize) -> usize {
+	if n <= 1 {
+		0
+	} else {
+		n.next_power_of_two().trailing_zeros() as usize
+	}
+}
+
+/// Encode that at most one literal in `lits` holds, or exactly one when
+/// `exactly`, with the binary encoding.
+///
+/// Literal `i` fixes `ceil(log2 n)` auxiliary decisions to the bits of `i`, so
+/// two literals that hold would have to agree on every bit, which only a
+/// literal does with itself. That costs `n * ceil(log2 n)` binary clauses, plus
+/// the clause over the literals that `exactly` adds. Only the literals fix the
+/// bits: the auxiliary decisions are unconstrained when no literal holds, and
+/// propagation through the encoding is weaker than the ladder's.
+fn bitwise(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	exactly: bool,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	let code = slv.new_bool_decisions(bits(lits.len()));
+	for (i, &lit) in lits.iter().enumerate() {
+		for (j, &bit) in code.iter().enumerate() {
+			let bit = if i >> j & 1 == 1 { bit } else { !bit };
+			slv.add_clause(reif.clause([!lit, bit]))?;
+		}
+	}
+	if exactly {
+		slv.add_clause(reif.clause(lits.iter().copied()))?;
+	}
+	Ok(())
 }
 
 /// The rows and columns of the grid that [`product`] places `n` literals on.
@@ -164,7 +205,7 @@ mod tests {
 
 	use crate::{
 		constraints::int_linear::encode::{amo::grid, amo_clauses},
-		lower::{AtMostOneEncoding, EncodeLevel},
+		lower::{AtMostOneEncoding, EncodeLevel, Lowerer},
 		model::{Model, deserialize::AnyView as ModelView},
 		solver::{Solver, Value},
 		tests::{holding, sum_of},
@@ -678,5 +719,103 @@ mod tests {
 				r[0] == Value::Bool(true) && holding(lits) == 1
 			},
 		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one_bitwise() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(3);
+		prb.linear(sum_of(&lits)).le(1).post().unwrap();
+		prb.expect_solutions_encoded_with(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Bitwise,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			Lowerer::DEFAULT_ENCODE_PB,
+			expect![[r#"
+    false, false, false
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_exactly_one_bitwise() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(3);
+		prb.linear(sum_of(&lits)).eq(1).post().unwrap();
+		prb.expect_solutions_encoded_with(
+			&lits,
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Bitwise,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			Lowerer::DEFAULT_ENCODE_PB,
+			expect![[r#"
+    false, false, true
+    false, true, false
+    true, false, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one_bitwise_half_reified() {
+		let mut prb = Model::default();
+		let a = prb.new_bool_decision();
+		let b = prb.new_bool_decision();
+		let c = prb.new_bool_decision();
+		let r = prb.new_bool_decision();
+		prb.linear(a * 1 + b * 1 + c * 1)
+			.le(1)
+			.implied_by(r)
+			.post()
+			.unwrap();
+		prb.expect_solutions_encoded_with(
+			&[a, b, c, r],
+			EncodeLevel::AtMostOne,
+			AtMostOneEncoding::Bitwise,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			Lowerer::DEFAULT_ENCODE_PB,
+			expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, false, true, true
+    false, true, false, false
+    false, true, false, true
+    false, true, true, false
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false
+    true, true, true, false"#]],
+		);
+	}
+
+	#[test]
+	fn test_encode_at_most_one_bitwise_priced_exactly() {
+		for n in 3..=6 {
+			for exactly in [false, true] {
+				let mut prb = Model::default();
+				let lits = prb.new_bool_decisions(n);
+				let builder = prb.linear(sum_of(&lits));
+				if exactly {
+					builder.eq(1).post().unwrap();
+				} else {
+					builder.le(1).post().unwrap();
+				}
+				let (slv, _): (Solver, _) = prb
+					.lower()
+					.encode(EncodeLevel::AtMostOne)
+					.encode_amo(AtMostOneEncoding::Bitwise)
+					.to_solver()
+					.unwrap();
+				assert_eq!(
+					slv.init_statistics().clauses,
+					amo_clauses(n, AtMostOneEncoding::Bitwise, exactly),
+					"n = {n}, exactly = {exactly}"
+				);
+			}
+		}
 	}
 }

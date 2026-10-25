@@ -107,6 +107,7 @@ impl From<CliAtMostOneEncoding> for AtMostOneEncoding {
 		match value {
 			CliAtMostOneEncoding::Ladder => AtMostOneEncoding::Ladder,
 			CliAtMostOneEncoding::Product => AtMostOneEncoding::Product,
+			CliAtMostOneEncoding::Bitwise => AtMostOneEncoding::Bitwise,
 		}
 	}
 }

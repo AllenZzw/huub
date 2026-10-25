@@ -80,6 +80,11 @@ pub enum AtMostOneEncoding {
 	/// `2n + 10 sqrt(n)` clauses, which is the smaller network from
 	/// twenty-eight literals on and the larger below that.
 	Product,
+	/// The binary encoding: `ceil(log2 n)` auxiliary decisions that spell out
+	/// the position of the literal that holds, and `n ceil(log2 n)` binary
+	/// clauses. The auxiliary decisions are unconstrained when no literal
+	/// holds.
+	Bitwise,
 }
 
 /// The clausal encoding that a cardinality constraint with a constant bound is
