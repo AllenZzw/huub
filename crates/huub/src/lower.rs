@@ -573,6 +573,12 @@ pub enum PseudoBooleanEncoding {
 	/// as a quotient and a remainder by a modulus of about the square root of
 	/// the bound, so that a node costs about the bound rather than its square.
 	Gmto,
+	/// A reduced ordered binary decision diagram over the terms, with a node
+	/// per level and interval of remaining slack, so that equal nodes share.
+	Bdd,
+	/// The sequential weight counter: a grid of one decision per term and sum
+	/// up to the bound, so `O(n k)` auxiliary decisions.
+	Swc,
 }
 
 /// The function CaDiCaL uses to compute the target size of the learned clause

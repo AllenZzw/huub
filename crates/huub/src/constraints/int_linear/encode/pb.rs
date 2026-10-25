@@ -1,15 +1,56 @@
 //! Encodings of the pseudo-Boolean constraints, whose terms are weighted
-//! literals, with the generalized totalizer or the generalized modulo
-//! totalizer, chosen by the [`PseudoBooleanEncoding`] that the lowering was
-//! configured with.
+//! literals, with the generalized totalizer, the generalized modulo totalizer,
+//! a binary decision diagram, or the sequential weight counter, chosen by the
+//! [`PseudoBooleanEncoding`] that the lowering was configured with.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use itertools::Itertools;
 
 use crate::{
 	constraints::int_linear::{DoubleIntVal, encode::Forward},
 	lower::{LoweringContext, LoweringError, PseudoBooleanEncoding},
 	solver,
 };
+
+/// The most nodes a [`BddGraph`] is allowed, past which the row is left to its
+/// propagators because the diagram of weights without much structure grows with
+/// the number of distinct sums rather than with the number of terms.
+const BDD_MAX_NODES: usize = 100_000;
+
+/// The most decisions a sequential weight counter may create, past which the
+/// row is left to its propagators.
+const SWC_MAX_DECISIONS: usize = 10_000_000;
+
+/// A branch of a [`BddNode`]: one of the two constants, or a node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BddChild {
+	/// The terms that follow cannot be made to fit.
+	False,
+	/// The node at this index of [`BddGraph::nodes`].
+	Node(usize),
+	/// The terms that follow fit whatever they are set to.
+	True,
+}
+
+/// The decision diagram of a weighted bound, without any decision.
+struct BddGraph {
+	/// The nodes, each after both of its children.
+	nodes: Vec<BddNode>,
+	/// The root of the diagram.
+	root: BddChild,
+}
+
+/// A node of a [`BddGraph`]: the term it branches on, and where each value of
+/// that term leads.
+struct BddNode {
+	/// The branch taken when the term is false.
+	lo: BddChild,
+	/// The branch taken when the term is true.
+	hi: BddChild,
+	/// The index of the term in the order of decreasing weight.
+	level: usize,
+}
 
 /// The sums a run of weighted literals can reach by a modulus, as the
 /// decisions that stand for the quotient and for the remainder of the sum,
@@ -81,6 +122,8 @@ pub(crate) fn at_most_weighted(
 	reif: Forward,
 ) -> Result<(), LoweringError> {
 	match encoding {
+		PseudoBooleanEncoding::Bdd => bdd(slv, terms, bound, reif),
+		PseudoBooleanEncoding::Swc => swc(slv, terms, bound, reif),
 		PseudoBooleanEncoding::Gte => {
 			let sums = totalized(slv, terms, bound + 1)?;
 			match sums.binary_search_by_key(&(bound + 1), |&(sum, _)| sum) {
@@ -109,6 +152,138 @@ pub(crate) fn at_most_weighted(
 	}
 }
 
+/// Encode that the weighted literals in `terms` sum to at most `bound` as a
+/// reduced ordered binary decision diagram, after Eén and Sörensson,
+/// *Translating pseudo-Boolean constraints into SAT* (JSAT, 2006).
+///
+/// The terms are taken by decreasing weight, and a node stands for the bound
+/// still to be met by the terms from its level on. A node that holds says that
+/// its term's value leads to a node that holds, which is the forward direction
+/// alone, so the definitions are satisfied by leaving every node false and only
+/// the root is stated through `reif`. The graph is built before any decision
+/// exists, and a row past [`BDD_MAX_NODES`] is one that [`fits`] refuses, which
+/// the caller consults first.
+fn bdd(
+	slv: &mut LoweringContext<'_>,
+	terms: &[(solver::View<bool>, DoubleIntVal)],
+	bound: DoubleIntVal,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	let ordered = terms
+		.iter()
+		.copied()
+		.sorted_by_key(|&(_, weight)| std::cmp::Reverse(weight))
+		.collect_vec();
+	let weights = ordered.iter().map(|&(_, w)| w).collect_vec();
+	let graph = bdd_graph(&weights, bound, BDD_MAX_NODES)
+		.expect("a row over the node cap is refused by `fits` before it is encoded");
+	let decisions = slv.new_bool_decisions(graph.nodes.len());
+	let at = |child: BddChild| match child {
+		BddChild::Node(i) => Some(decisions[i]),
+		BddChild::False | BddChild::True => None,
+	};
+	for (node, &lit) in graph.nodes.iter().zip(&decisions) {
+		let x = ordered[node.level].0;
+		match node.hi {
+			BddChild::True => {}
+			BddChild::False => slv.add_clause([!lit, !x])?,
+			hi => slv.add_clause([!lit, !x, at(hi).expect("a node")])?,
+		}
+		match node.lo {
+			BddChild::True => {}
+			BddChild::False => slv.add_clause([!lit, x])?,
+			lo => slv.add_clause([!lit, x, at(lo).expect("a node")])?,
+		}
+	}
+	match graph.root {
+		BddChild::True => Ok(()),
+		BddChild::False => slv.add_clause(reif.clause([])),
+		root => slv.add_clause(reif.clause(at(root))),
+	}
+}
+
+/// The decision diagram of `weights` taken by decreasing weight under `bound`,
+/// or [`None`] once it would hold more than `cap` nodes. The levels of its
+/// nodes index the weights in that order.
+///
+/// A node is made for a bound still to be met, and stands for every bound in
+/// the interval that gives the same two branches, so the nodes that two bounds
+/// share are one. A bound below zero is false, and one that the weights from
+/// the level on cannot exceed is true.
+fn bdd_graph(weights: &[DoubleIntVal], bound: DoubleIntVal, cap: usize) -> Option<BddGraph> {
+	struct Builder<'a> {
+		cap: usize,
+		/// For each level, the intervals of bounds that share a node, by their
+		/// least bound, with it.
+		intervals: Vec<BTreeMap<DoubleIntVal, (DoubleIntVal, BddChild)>>,
+		nodes: Vec<BddNode>,
+		/// The weights at and after each level, summed.
+		suffix: Vec<DoubleIntVal>,
+		weights: &'a [DoubleIntVal],
+	}
+	impl Builder<'_> {
+		/// The child for `slack` at `level` and the interval of slacks that it
+		/// stands for.
+		fn build(
+			&mut self,
+			level: usize,
+			slack: DoubleIntVal,
+		) -> Option<(BddChild, DoubleIntVal, DoubleIntVal)> {
+			if slack < 0 {
+				return Some((BddChild::False, DoubleIntVal::MIN, -1));
+			}
+			if slack >= self.suffix[level] {
+				return Some((BddChild::True, self.suffix[level], DoubleIntVal::MAX));
+			}
+			if let Some((&lo, &(hi, child))) = self.intervals[level].range(..=slack).next_back()
+				&& slack <= hi
+			{
+				return Some((child, lo, hi));
+			}
+			let weight = self.weights[level];
+			let (lo, lo_min, lo_max) = self.build(level + 1, slack)?;
+			let (hi, hi_min, hi_max) = self.build(level + 1, slack - weight)?;
+			let (min, max) = (
+				lo_min.max(hi_min.saturating_add(weight)),
+				lo_max.min(hi_max.saturating_add(weight)),
+			);
+			let child = if lo == hi {
+				lo
+			} else {
+				if self.nodes.len() >= self.cap {
+					return None;
+				}
+				self.nodes.push(BddNode { lo, hi, level });
+				BddChild::Node(self.nodes.len() - 1)
+			};
+			self.intervals[level].insert(min, (max, child));
+			Some((child, min, max))
+		}
+	}
+	let weights = weights
+		.iter()
+		.copied()
+		.sorted_by_key(|&w| std::cmp::Reverse(w))
+		.collect_vec();
+	let weights = weights.as_slice();
+	let mut suffix = vec![0; weights.len() + 1];
+	for (i, &w) in weights.iter().enumerate().rev() {
+		suffix[i] = suffix[i + 1] + w;
+	}
+	let mut builder = Builder {
+		cap,
+		intervals: vec![BTreeMap::new(); weights.len() + 1],
+		nodes: Vec::new(),
+		suffix,
+		weights,
+	};
+	let (root, _, _) = builder.build(0, bound)?;
+	Some(BddGraph {
+		nodes: builder.nodes,
+		root,
+	})
+}
+
 /// The least integer whose square is at least `n`, for a non-negative `n`.
 fn ceil_sqrt(n: DoubleIntVal) -> DoubleIntVal {
 	let root = n.isqrt();
@@ -132,6 +307,22 @@ pub(crate) fn clauses(
 	encoding: PseudoBooleanEncoding,
 ) -> usize {
 	match encoding {
+		PseudoBooleanEncoding::Bdd => match bdd_graph(weights, bound, BDD_MAX_NODES) {
+			// A branch to the constant true states nothing, and the root states
+			// one clause unless it is that constant.
+			Some(graph) => {
+				let branches = graph
+					.nodes
+					.iter()
+					.flat_map(|node| [node.lo, node.hi])
+					.filter(|&child| child != BddChild::True)
+					.count();
+				branches + usize::from(graph.root != BddChild::True)
+			}
+			// The encoder refuses this row, so what it would cost is unbounded.
+			None => usize::MAX,
+		},
+		PseudoBooleanEncoding::Swc => swc_clauses(weights, bound),
 		PseudoBooleanEncoding::Gte => {
 			let (sums, clauses) = totalized_sums(weights, bound + 1);
 			clauses + usize::from(sums.contains(&(bound + 1)))
@@ -148,6 +339,28 @@ pub(crate) fn clauses(
 			};
 			clauses + past + refused
 		}
+	}
+}
+
+/// Whether the encoder of `encoding` can build the row over terms of the given
+/// `weights` under `bound` at all, which is checked before any decision is
+/// created.
+///
+/// Only two encoders can refuse a row: a diagram of weights without much
+/// structure holds more nodes than [`BDD_MAX_NODES`], and a sequential weight
+/// counter needs more decisions than [`SWC_MAX_DECISIONS`].
+pub(crate) fn fits(
+	weights: &[DoubleIntVal],
+	bound: DoubleIntVal,
+	encoding: PseudoBooleanEncoding,
+) -> bool {
+	match encoding {
+		PseudoBooleanEncoding::Bdd => bdd_graph(weights, bound, BDD_MAX_NODES).is_some(),
+		PseudoBooleanEncoding::Swc => usize::try_from(bound + 1)
+			.ok()
+			.and_then(|k| k.checked_mul(weights.len()))
+			.is_some_and(|decisions| decisions <= SWC_MAX_DECISIONS),
+		PseudoBooleanEncoding::Gmto | PseudoBooleanEncoding::Gte => true,
 	}
 }
 
@@ -291,6 +504,71 @@ fn modulo_totalized_sums(
 	(run, clauses)
 }
 
+/// Encode that the weighted literals in `terms` sum to at most `bound` as a
+/// sequential weight counter, after Hölldobler, Manthey, and Steinke, *A
+/// compact encoding of pseudo-Boolean constraints into SAT* (KI 2012).
+///
+/// The decision `s[i][j]` says that the first `i` terms sum to at least `j`,
+/// for `j` up to `bound + 1`, where every larger sum is folded. A counter is
+/// carried to the next term, and raised by the term's weight when it is true,
+/// which is the forward direction alone: the definitions are satisfied by
+/// leaving every counter false, and only the refusal of the last counter at
+/// `bound + 1` goes through `reif`. It costs a table of `n * (bound + 1)`
+/// decisions.
+fn swc(
+	slv: &mut LoweringContext<'_>,
+	terms: &[(solver::View<bool>, DoubleIntVal)],
+	bound: DoubleIntVal,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	let total: DoubleIntVal = terms.iter().map(|&(_, w)| w).sum();
+	if bound < 0 {
+		return slv.add_clause(reif.clause([]));
+	}
+	// The terms cannot reach past the bound, so it forbids nothing.
+	if total <= bound {
+		return Ok(());
+	}
+	let k = bound + 1;
+	let width = usize::try_from(k).expect("a row that `fits` has a table that can be indexed");
+	let mut previous: Option<Vec<solver::View<bool>>> = None;
+	for &(x, weight) in terms {
+		let row = slv.new_bool_decisions(width);
+		let at = |sum: DoubleIntVal| {
+			row[usize::try_from(sum.min(k) - 1).expect("a sum is at least one")]
+		};
+		slv.add_clause([!x, at(weight)])?;
+		if let Some(previous) = &previous {
+			for (j, &before) in previous.iter().enumerate() {
+				slv.add_clause([!before, row[j]])?;
+				let sum = DoubleIntVal::try_from(j + 1).expect("a counter fits the double width");
+				slv.add_clause([!x, !before, at(sum + weight)])?;
+			}
+		}
+		previous = Some(row);
+	}
+	let last = previous.expect("terms that sum past the bound are not empty");
+	slv.add_clause(reif.clause([!last[width - 1]]))
+}
+
+/// An upper bound on the clauses that [`swc`] states over terms of the given
+/// `weights` under `bound`: one for the first term, `2 * (bound + 1) + 1` for
+/// each of the others, and the refusal.
+fn swc_clauses(weights: &[DoubleIntVal], bound: DoubleIntVal) -> usize {
+	let total: DoubleIntVal = weights.iter().sum();
+	if bound < 0 {
+		return 1;
+	}
+	if total <= bound {
+		return 0;
+	}
+	let k = usize::try_from(bound + 1).unwrap_or(usize::MAX);
+	let later = weights.len().saturating_sub(1);
+	later
+		.saturating_mul(k.saturating_mul(2).saturating_add(1))
+		.saturating_add(2)
+}
+
 /// The sums a run of weighted literals can reach, each with the decision that
 /// reaching it raises, and each at or past `over` folded onto `over` itself.
 ///
@@ -398,119 +676,101 @@ impl ModuloRun {
 mod tests {
 	use std::iter;
 
-	use expect_test::expect;
+	use expect_test::{Expect, expect};
 	use itertools::Itertools;
 
 	use crate::{
 		IntVal,
-		constraints::int_linear::{DoubleIntVal, encode::at_most_weighted_clauses, gcd},
+		constraints::int_linear::{
+			DoubleIntVal,
+			encode::{at_most_weighted_clauses, fits, pb::bdd_graph},
+			gcd,
+		},
 		lower::{EncodeLevel, Lowerer, PseudoBooleanEncoding},
 		model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp},
 		solver::Solver,
 	};
 
-	/// The price of a pseudo-Boolean constraint follows the totalizer it
-	/// would build sum for sum, so it is the clause count that lowering keeps,
-	/// for both encodings and both comparators.
-	#[test]
-	fn test_encode_pseudo_boolean_priced_exactly() {
-		// A fixed sequence of weights, so that every run prices the same
-		// constraints.
-		let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-		let mut next = move || {
-			seed ^= seed << 13;
-			seed ^= seed >> 7;
-			seed ^= seed << 17;
-			seed
+	const EXPECTED_PLAIN: Expect = expect![[r#"
+    false, false, false, false
+    false, false, false, true
+    false, false, true, false
+    false, true, false, false
+    false, true, false, true
+    true, false, false, false
+    true, false, false, true
+    true, false, true, false
+    true, true, false, false"#]];
+	const EXPECTED_REIFIED: Expect = expect![[r#"
+    false, false, false, false, false
+    false, false, false, false, true
+    false, false, false, true, false
+    false, false, false, true, true
+    false, false, true, false, false
+    false, false, true, false, true
+    false, false, true, true, false
+    false, true, false, false, false
+    false, true, false, false, true
+    false, true, false, true, false
+    false, true, false, true, true
+    false, true, true, false, false
+    false, true, true, true, false
+    true, false, false, false, false
+    true, false, false, false, true
+    true, false, false, true, false
+    true, false, false, true, true
+    true, false, true, false, false
+    true, false, true, false, true
+    true, false, true, true, false
+    true, true, false, false, false
+    true, true, false, false, true
+    true, true, false, true, false
+    true, true, true, false, false
+    true, true, true, true, false"#]];
+
+	/// The row `a + 2b + 3c + 2d <= 4`, optionally implied by a literal.
+	fn expect_encoded(pb: PseudoBooleanEncoding, reified: bool, expect: Expect) {
+		let mut prb = Model::default();
+		let [a, b, c, d, r] = [0; 5].map(|_| prb.new_bool_decision());
+		let row = prb.linear(a * 1 + b * 2 + c * 3 + d * 2).le(4);
+		let vars = if reified {
+			row.implied_by(r).post().unwrap();
+			vec![a, b, c, d, r]
+		} else {
+			row.post().unwrap();
+			vec![a, b, c, d]
 		};
-		let mut checked = 0;
-		for n in 2..=9 {
-			for _ in 0..8 {
-				let weights = (0..n)
-					.map(|_| IntVal::try_from(next() % 9 + 1).unwrap())
-					.collect_vec();
-				// Equal weights are a cardinality constraint, and a common
-				// divisor is folded out before the shape is read, which would
-				// price other weights than these.
-				let divisor = weights
-					.iter()
-					.fold(0, |g, &w| gcd(g, u64::try_from(w).unwrap()));
-				if weights.iter().all_equal() || divisor != 1 {
-					continue;
-				}
-				let total: IntVal = weights.iter().sum();
-				// A weight past the bound fixes its literal before lowering,
-				// and so does one the bound cannot do without under an
-				// equality; the bounds between leave every term to the
-				// encoder.
-				let widest = *weights.iter().max().unwrap();
-				let (lo, hi) = (widest, total - widest);
-				if lo > hi {
-					continue;
-				}
-				for rhs in [lo, (lo + hi) / 2, hi] {
-					for equality in [false, true] {
-						for pb in [PseudoBooleanEncoding::Gte, PseudoBooleanEncoding::Gmto] {
-							let mut prb = Model::default();
-							let lits = prb.new_bool_decisions(n);
-							let sum =
-								lits[1..].iter().zip(&weights[1..]).fold(
-									IntLinearExp::from(lits[0] * weights[0]),
-									|acc, (&l, &w)| acc + l * w,
-								);
-							// The totalizer's tree follows the order of the
-							// terms, which is the order the expression
-							// holds them in.
-							let wide = sum
-								.terms
-								.values()
-								.map(|&w| DoubleIntVal::from(w))
-								.collect_vec();
-							let builder = prb.linear(sum);
-							let posted = if equality {
-								builder.eq(rhs).post()
-							} else {
-								builder.le(rhs).post()
-							};
-							// A bound no subset of the weights meets is refused
-							// at posting, and there is then nothing to price.
-							if posted.is_err() {
-								continue;
-							}
-							let Ok((slv, _)): Result<(Solver, _), _> = prb
-								.lower()
-								.encode(EncodeLevel::PseudoBoolean)
-								.encode_pb(pb)
-								.to_solver()
-							else {
-								continue;
-							};
-							// Only the weighted shape is priced; a bound the
-							// weights make trivial or a clause is not priced.
-							if slv.init_statistics().auxiliary_decisions == 0 {
-								continue;
-							}
-							let (bound, total) =
-								(DoubleIntVal::from(rhs), DoubleIntVal::from(total));
-							let priced = at_most_weighted_clauses(&wide, bound, pb)
-								+ if equality {
-									at_most_weighted_clauses(&wide, total - bound, pb)
-								} else {
-									0
-								};
-							assert_eq!(
-								priced,
-								slv.init_statistics().clauses,
-								"{weights:?} {} {rhs} by {pb:?}",
-								if equality { "=" } else { "<=" }
-							);
-							checked += 1;
-						}
-					}
-				}
-			}
-		}
-		assert!(checked > 100, "only {checked} constraints priced");
+		prb.expect_solutions_encoded_with(
+			&vars,
+			EncodeLevel::PseudoBoolean,
+			Lowerer::DEFAULT_ENCODE_AMO,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			pb,
+			expect,
+		);
+	}
+
+	/// Bdd encoding of the row.
+	#[test]
+	fn test_encode_pseudo_boolean_bdd() {
+		expect_encoded(PseudoBooleanEncoding::Bdd, false, EXPECTED_PLAIN);
+	}
+
+	/// A diagram that would hold more nodes than the cap is not built.
+	#[test]
+	fn test_encode_pseudo_boolean_bdd_graph_cap() {
+		let weights = [3, 5, 7, 11, 13];
+		assert_eq!(
+			bdd_graph(&weights, 20, 1_000).map(|g| g.nodes.len()),
+			Some(8)
+		);
+		assert!(bdd_graph(&weights, 20, 7).is_none());
+	}
+
+	/// Bdd encoding of the row implied by a literal.
+	#[test]
+	fn test_encode_pseudo_boolean_bdd_half_reified() {
+		expect_encoded(PseudoBooleanEncoding::Bdd, true, EXPECTED_REIFIED);
 	}
 
 	/// The two networks on the same constraint, read back from the statistics
@@ -601,6 +861,49 @@ mod tests {
     true, false, false
     true, true, false"#]],
 		);
+	}
+
+	/// A sequential weight counter whose table would not fit in memory is
+	/// refused, and the other encodings never are.
+	#[test]
+	fn test_encode_pseudo_boolean_fits() {
+		let weights = [1; 200];
+		assert!(!fits(&weights, 5_000_000, PseudoBooleanEncoding::Swc));
+		assert!(fits(&weights, 5_000_000, PseudoBooleanEncoding::Gte));
+		assert!(fits(&weights, 5, PseudoBooleanEncoding::Swc));
+		assert!(fits(&[1, 2, 3, 2], 4, PseudoBooleanEncoding::Bdd));
+		// Forty weights spread over a thousand values share almost no
+		// intervals, so the diagram outgrows the cap.
+		let weights: Vec<DoubleIntVal> = (0..40).map(|i| 500 + (i * i * 37) % 1000).collect();
+		let bound = weights.iter().sum::<DoubleIntVal>() / 2;
+		assert!(!fits(&weights, bound, PseudoBooleanEncoding::Bdd));
+	}
+
+	/// The clause limit admits a row at its estimate and refuses it one below,
+	/// for the diagram and the counter.
+	#[test]
+	fn test_encode_pseudo_boolean_gate_by_estimate() {
+		for pb in [PseudoBooleanEncoding::Bdd, PseudoBooleanEncoding::Swc] {
+			let estimate = at_most_weighted_clauses(&[1, 2, 3, 2], 4, pb);
+			let encoded = |max| {
+				let mut prb = Model::default();
+				let lits = prb.new_bool_decisions(4);
+				prb.linear(lits[0] * 1 + lits[1] * 2 + lits[2] * 3 + lits[3] * 2)
+					.le(4)
+					.post()
+					.unwrap();
+				let (slv, _): (Solver, _) = prb
+					.lower()
+					.encode(EncodeLevel::PseudoBoolean)
+					.encode_pb(pb)
+					.encode_max_clauses(max)
+					.to_solver()
+					.unwrap();
+				slv.init_statistics().propagators == 0
+			};
+			assert!(encoded(estimate), "{pb:?} refused at its estimate");
+			assert!(!encoded(estimate - 1), "{pb:?} admitted past its estimate");
+		}
 	}
 
 	#[test]
@@ -930,6 +1233,146 @@ mod tests {
 		);
 	}
 
+	/// The price of a pseudo-Boolean constraint follows the totalizer it
+	/// would build sum for sum, so it is the clause count that lowering keeps,
+	/// for both encodings and both comparators.
+	#[test]
+	fn test_encode_pseudo_boolean_priced_exactly() {
+		// A fixed sequence of weights, so that every run prices the same
+		// constraints.
+		let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+		let mut next = move || {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed
+		};
+		let mut checked = 0;
+		for n in 2..=9 {
+			for _ in 0..8 {
+				let weights = (0..n)
+					.map(|_| IntVal::try_from(next() % 9 + 1).unwrap())
+					.collect_vec();
+				// Equal weights are a cardinality constraint, and a common
+				// divisor is folded out before the shape is read, which would
+				// price other weights than these.
+				let divisor = weights
+					.iter()
+					.fold(0, |g, &w| gcd(g, u64::try_from(w).unwrap()));
+				if weights.iter().all_equal() || divisor != 1 {
+					continue;
+				}
+				let total: IntVal = weights.iter().sum();
+				// A weight past the bound fixes its literal before lowering,
+				// and so does one the bound cannot do without under an
+				// equality; the bounds between leave every term to the
+				// encoder.
+				let widest = *weights.iter().max().unwrap();
+				let (lo, hi) = (widest, total - widest);
+				if lo > hi {
+					continue;
+				}
+				for rhs in [lo, (lo + hi) / 2, hi] {
+					for equality in [false, true] {
+						for pb in [PseudoBooleanEncoding::Gte, PseudoBooleanEncoding::Gmto] {
+							let mut prb = Model::default();
+							let lits = prb.new_bool_decisions(n);
+							let sum =
+								lits[1..].iter().zip(&weights[1..]).fold(
+									IntLinearExp::from(lits[0] * weights[0]),
+									|acc, (&l, &w)| acc + l * w,
+								);
+							// The totalizer's tree follows the order of the
+							// terms, which is the order the expression
+							// holds them in.
+							let wide = sum
+								.terms
+								.values()
+								.map(|&w| DoubleIntVal::from(w))
+								.collect_vec();
+							let builder = prb.linear(sum);
+							let posted = if equality {
+								builder.eq(rhs).post()
+							} else {
+								builder.le(rhs).post()
+							};
+							// A bound no subset of the weights meets is refused
+							// at posting, and there is then nothing to price.
+							if posted.is_err() {
+								continue;
+							}
+							let Ok((slv, _)): Result<(Solver, _), _> = prb
+								.lower()
+								.encode(EncodeLevel::PseudoBoolean)
+								.encode_pb(pb)
+								.to_solver()
+							else {
+								continue;
+							};
+							// Only the weighted shape is priced; a bound the
+							// weights make trivial or a clause is not priced.
+							if slv.init_statistics().auxiliary_decisions == 0 {
+								continue;
+							}
+							let (bound, total) =
+								(DoubleIntVal::from(rhs), DoubleIntVal::from(total));
+							let priced = at_most_weighted_clauses(&wide, bound, pb)
+								+ if equality {
+									at_most_weighted_clauses(&wide, total - bound, pb)
+								} else {
+									0
+								};
+							let stated = slv.init_statistics().clauses;
+							let message = format!(
+								"{weights:?} {} {rhs} by {pb:?}",
+								if equality { "=" } else { "<=" }
+							);
+							assert_eq!(priced, stated, "{message}");
+							checked += 1;
+						}
+					}
+				}
+			}
+		}
+		assert!(checked > 100, "only {checked} constraints priced");
+	}
+
+	/// The diagram and the counter are priced as upper bounds, because a clause
+	/// that folds is not kept.
+	#[test]
+	fn test_encode_pseudo_boolean_priced_bound_bdd_swc() {
+		for (weights, rhs) in [(vec![1, 2, 3, 2], 4), (vec![1, 2, 3, 4, 5], 7)] {
+			for pb in [PseudoBooleanEncoding::Bdd, PseudoBooleanEncoding::Swc] {
+				let mut prb = Model::default();
+				let lits = prb.new_bool_decisions(weights.len());
+				let sum = lits[1..]
+					.iter()
+					.zip(&weights[1..])
+					.fold(IntLinearExp::from(lits[0] * weights[0]), |acc, (&l, &w)| {
+						acc + l * w
+					});
+				let wide = sum
+					.terms
+					.values()
+					.map(|&w| DoubleIntVal::from(w))
+					.collect_vec();
+				prb.linear(sum).le(rhs).post().unwrap();
+				let (slv, _): (Solver, _) = prb
+					.lower()
+					.encode(EncodeLevel::PseudoBoolean)
+					.encode_pb(pb)
+					.to_solver()
+					.unwrap();
+				let priced = at_most_weighted_clauses(&wide, DoubleIntVal::from(rhs), pb);
+				let stated = slv.init_statistics().clauses;
+				assert!(
+					stated <= priced,
+					"{stated} > {priced}, {weights:?} by {pb:?}"
+				);
+			}
+		}
+	}
+
 	/// A fully reified weighted sum asks for the converse direction, which the
 	/// totalizer does not state, so it must keep falling through to its
 	/// propagators.
@@ -958,5 +1401,17 @@ mod tests {
     true, true, false, true
     true, true, true, false"#]],
 		);
+	}
+
+	/// Swc encoding of the row.
+	#[test]
+	fn test_encode_pseudo_boolean_swc() {
+		expect_encoded(PseudoBooleanEncoding::Swc, false, EXPECTED_PLAIN);
+	}
+
+	/// Swc encoding of the row implied by a literal.
+	#[test]
+	fn test_encode_pseudo_boolean_swc_half_reified() {
+		expect_encoded(PseudoBooleanEncoding::Swc, true, EXPECTED_REIFIED);
 	}
 }

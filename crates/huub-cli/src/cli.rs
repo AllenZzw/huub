@@ -425,6 +425,11 @@ pub(crate) enum CliPseudoBooleanEncoding {
 	/// The generalized modulo totalizer, which carries each sum as a quotient
 	/// and a remainder by a modulus of about the square root of the bound.
 	Gmto,
+	/// A reduced ordered binary decision diagram with shared nodes.
+	Bdd,
+	/// The sequential weight counter, a grid of one decision per term and
+	/// partial sum.
+	Swc,
 }
 
 /// Rules of the pseudo-Boolean engine for choosing, per row, between counting

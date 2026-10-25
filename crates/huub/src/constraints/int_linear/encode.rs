@@ -27,7 +27,7 @@ pub(crate) use self::{
 	cardinality::{
 		at_most_decision, at_most_k, clauses as at_most_k_clauses, decision_clauses, equal_decision,
 	},
-	pb::{at_most_weighted, clauses as at_most_weighted_clauses},
+	pb::{at_most_weighted, clauses as at_most_weighted_clauses, fits},
 };
 use crate::{
 	IntVal,
@@ -471,7 +471,10 @@ pub(crate) fn encode_bool_shape(
 							0
 						}
 				};
-				if row_admitted(slv, weighted.len(), bound, total, clauses) {
+				let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
+				let buildable =
+					fits(&weights, bound, pb) && (!equality || fits(&weights, total - bound, pb));
+				if buildable && row_admitted(slv, weighted.len(), bound, total, clauses) {
 					if equality {
 						let rest = weighted.iter().map(|&(l, w)| (!l, w)).collect_vec();
 						at_most_weighted(slv, &rest, total - bound, pb, fwd)?;

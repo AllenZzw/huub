@@ -539,6 +539,8 @@ impl From<CliPseudoBooleanEncoding> for PseudoBooleanEncoding {
 		match value {
 			CliPseudoBooleanEncoding::Gte => PseudoBooleanEncoding::Gte,
 			CliPseudoBooleanEncoding::Gmto => PseudoBooleanEncoding::Gmto,
+			CliPseudoBooleanEncoding::Bdd => PseudoBooleanEncoding::Bdd,
+			CliPseudoBooleanEncoding::Swc => PseudoBooleanEncoding::Swc,
 		}
 	}
 }
