@@ -496,13 +496,13 @@ where
 mod tests {
 	use std::num::NonZero;
 
-	use crate::{IntVal, solver::IntLitMeaning, views::linear_view::LinearView};
+	use crate::{solver::IntLitMeaning, views::linear_view::LinearView};
 
 	#[test]
 	fn test_transform_meaning_negative_scale_keeps_the_offset() {
 		// The view is `5 - x`, so `x >= 3` holds exactly when the view is below
 		// 3, and `x < 3` exactly when the view is at least 3.
-		let view = LinearView::new(NonZero::new(-1).unwrap(), 5 as IntVal, ());
+		let view = LinearView::new(NonZero::new(-1).unwrap(), 5, ());
 		assert_eq!(
 			view.transform_meaning(IntLitMeaning::GreaterEq(3)),
 			IntLitMeaning::Less(3)
