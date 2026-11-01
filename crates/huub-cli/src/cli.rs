@@ -199,17 +199,20 @@ pub struct Cli<'a> {
 	/// reaches the level that encodes it.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliAtMostOneEncoding::Ladder, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_amo: CliAtMostOneEncoding,
-	/// State a cardinality constraint with the given encoding, once
-	/// `--encode` reaches the level that encodes it.
+	/// State a cardinality constraint, a count of Boolean terms against a
+	/// constant, with the given encoding, once `--encode` reaches the level
+	/// that encodes it. A count against a decision is `--encode-count`.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliCardinalityEncoding::Network, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_card: CliCardinalityEncoding,
 	/// State pseudo-Boolean constraints with the given encoding, once
 	/// `--encode` reaches the level that encodes them.
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliPseudoBooleanEncoding::Gte, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_pb: CliPseudoBooleanEncoding,
-	/// State a count of Boolean terms into an integer decision as one
-	/// cardinality network read in both directions, rather than leaving it to
-	/// its propagators, at any `--encode` level.
+	/// State a count of Boolean terms against an integer decision, `Σ xᵢ = y`
+	/// as the like-term rewrite creates it, as one cardinality network read in
+	/// both directions, rather than leaving it to its propagators, at any
+	/// `--encode` level. It does not read `--encode-card`, which is for a count
+	/// against a constant.
 	#[arg(long, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_count: bool,
 	/// Leave an at-most-one, cardinality, or pseudo-Boolean constraint with
@@ -233,7 +236,7 @@ pub struct Cli<'a> {
 	/// Gather the terms of a linear constraint that share a coefficient into a
 	/// sum decision, defined by its own equality, before the constraint is
 	/// encoded or given to a propagator.
-	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::EqualAll, help_heading = CLI_SECTION_INIT)]
+	#[arg(long, value_enum, value_name = "rule", default_value_t = CliCollectTerms::Off, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_terms: CliCollectTerms,
 	/// Least number of terms with one coefficient that `--collect-terms`
 	/// gathers into a sum decision.

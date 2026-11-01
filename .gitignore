@@ -19,3 +19,5 @@ results/
 progress/
 tests/
 paper/
+# Packed source of the paper experiments.
+/experiments/

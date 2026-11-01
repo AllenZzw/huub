@@ -859,11 +859,9 @@ impl Lowerer {
 	/// The default value when [`collect_terms`](Lowerer::collect_terms) is not
 	/// explicitly set.
 	///
-	/// Gathering every group of like terms, Boolean or integer, is the rule
-	/// the sweep of the like-term rewrite selected: shorter residual
-	/// constraints and one propagator per group rather than one long weighted
-	/// sum.
-	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::EqualAll;
+	/// Constraints are left as they are: gathering like terms is an opt-in
+	/// rewrite, evaluated against this baseline.
+	pub const DEFAULT_COLLECT_TERMS: CollectTerms = CollectTerms::Off;
 	/// The default value when [`conditioning`](Lowerer::conditioning) is not
 	/// explicitly set.
 	pub const DEFAULT_CONDITIONING: bool = false;
