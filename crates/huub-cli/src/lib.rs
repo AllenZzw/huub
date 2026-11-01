@@ -217,7 +217,6 @@ impl<'a> Cli<'a> {
 					("intDecisions", &stats.int_decisions),
 					("propagators", &stats.propagators),
 					("clauses", &stats.clauses),
-					("unifiedDecisions", &meta.stats.unified_decisions),
 					("extractedViews", &meta.stats.extracted_views),
 					(
 						"initTime",
