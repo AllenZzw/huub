@@ -124,7 +124,7 @@ impl<Var> LinearView<NonZero<IntVal>, IntVal, Var> {
 	/// Transform a [`IntLitMeaning`] from the variable given the view's scale
 	/// and offset.
 	pub(crate) fn transform_meaning(&self, meaning: IntLitMeaning) -> IntLitMeaning {
-		let neg_transform_val = |v| (v * -self.scale.get()) - self.offset;
+		let neg_transform_val = |v| (v * -self.scale.get()) + self.offset;
 		match meaning {
 			IntLitMeaning::Eq(v) => IntLitMeaning::Eq(self.transform_val(v)),
 			IntLitMeaning::NotEq(v) => IntLitMeaning::NotEq(self.transform_val(v)),
@@ -489,5 +489,27 @@ where
 
 	fn val(&self, sol: Solution<'_>) -> IntVal {
 		self.transform_val(self.var.val(sol))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::num::NonZero;
+
+	use crate::{IntVal, solver::IntLitMeaning, views::linear_view::LinearView};
+
+	#[test]
+	fn test_transform_meaning_negative_scale_keeps_the_offset() {
+		// The view is `5 - x`, so `x >= 3` holds exactly when the view is below
+		// 3, and `x < 3` exactly when the view is at least 3.
+		let view = LinearView::new(NonZero::new(-1).unwrap(), 5 as IntVal, ());
+		assert_eq!(
+			view.transform_meaning(IntLitMeaning::GreaterEq(3)),
+			IntLitMeaning::Less(3)
+		);
+		assert_eq!(
+			view.transform_meaning(IntLitMeaning::Less(3)),
+			IntLitMeaning::GreaterEq(3)
+		);
 	}
 }
