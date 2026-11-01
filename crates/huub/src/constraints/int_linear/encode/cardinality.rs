@@ -27,7 +27,7 @@ use crate::{
 ///
 /// `floor` is separate because no output stands beside it: the count is never
 /// negative, so a bound that can be is refused outright rather than compared.
-pub(crate) fn at_most_decision(
+pub(super) fn at_most_decision(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	at_least: &[solver::View<bool>],
@@ -63,7 +63,7 @@ pub(crate) fn at_most_decision(
 /// Only that refusal is conditional on the reification. The rest defines
 /// outputs from inputs, and raising every output satisfies all of it, so
 /// stating it unconditionally constrains no literal.
-pub(crate) fn at_most_k(
+pub(super) fn at_most_k(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	k: usize,
@@ -89,7 +89,7 @@ pub(crate) fn at_most_k(
 /// to a power of two, and the totalizer is priced over its tree. The reading is
 /// one clause. It is a bound rather than a count because the padding and the
 /// folding of constants and unit clauses only ever remove clauses.
-pub(crate) fn clauses(n: usize, k: usize, encoding: CardinalityEncoding) -> usize {
+pub(super) fn clauses(n: usize, k: usize, encoding: CardinalityEncoding) -> usize {
 	if k >= n {
 		return 0;
 	}
@@ -150,7 +150,7 @@ fn counted(
 	let mut run = sorted(slv, &padded[..width], exact)?;
 	for block in padded[width..].chunks(width) {
 		let block = sorted(slv, block, exact)?;
-		run = simplified_merge(slv, &run, &block, exact)?;
+		run = merged(slv, &run, &block, exact, true)?;
 		run.truncate(width);
 	}
 	Ok(run)
@@ -159,7 +159,7 @@ fn counted(
 /// An upper bound on the clauses that [`equal_decision`] or
 /// [`at_most_decision`] states over `n` literals for a bound that takes `reach`
 /// values, without building any of them.
-pub(crate) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize {
+pub(super) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize {
 	let comparators = comparators(n, reach.next_power_of_two());
 	// Every comparator states three clauses, and three more where the reading
 	// has to recover a literal from an output. Each value the bound takes is
@@ -190,7 +190,7 @@ pub(crate) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize 
 /// because no output stands beside either. `floor` refuses a bound below zero,
 /// which no count reaches from above, and `cap` refuses one past `lits.len()`,
 /// which no count reaches from below.
-pub(crate) fn equal_decision(
+pub(super) fn equal_decision(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	at_least: &[solver::View<bool>],
@@ -223,11 +223,16 @@ pub(crate) fn equal_decision(
 /// even positions of both runs and the odd positions of both runs separately
 /// leaves two results that, read alongside each other, are out of order by at
 /// most one place, so a single comparator per place finishes the join.
+///
+/// The least of the whole is the least of the odd positions, and `truncated`
+/// leaves it out, so that the join is only long enough to carry one place past
+/// either run.
 fn merged(
 	slv: &mut LoweringContext<'_>,
 	a: &[solver::View<bool>],
 	b: &[solver::View<bool>],
 	exact: bool,
+	truncated: bool,
 ) -> Result<Vec<solver::View<bool>>, LoweringError> {
 	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
 	if let (&[a], &[b]) = (a, b) {
@@ -237,11 +242,22 @@ fn merged(
 	let every_other = |run: &[solver::View<bool>], from: usize| {
 		run.iter().skip(from).step_by(2).copied().collect_vec()
 	};
-	let evens = merged(slv, &every_other(a, 0), &every_other(b, 0), exact)?;
-	let odds = merged(slv, &every_other(a, 1), &every_other(b, 1), exact)?;
-	// The greatest of the whole is the greatest of the even positions, and the
-	// least is the least of the odd ones; each place in between is settled by
-	// one comparator.
+	let evens = merged(
+		slv,
+		&every_other(a, 0),
+		&every_other(b, 0),
+		exact,
+		truncated,
+	)?;
+	let odds = merged(
+		slv,
+		&every_other(a, 1),
+		&every_other(b, 1),
+		exact,
+		truncated,
+	)?;
+	// The greatest of the whole is the greatest of the even positions; each
+	// place in between is settled by one comparator.
 	let mut out = Vec::with_capacity(2 * a.len());
 	out.push(evens[0]);
 	for (&x, &y) in evens[1..].iter().zip(&odds) {
@@ -249,34 +265,8 @@ fn merged(
 		out.push(hi);
 		out.push(lo);
 	}
-	out.push(odds[odds.len() - 1]);
-	Ok(out)
-}
-
-/// Two runs sorted greatest first, joined into one that is only long enough to
-/// carry one place past either of them.
-fn simplified_merge(
-	slv: &mut LoweringContext<'_>,
-	a: &[solver::View<bool>],
-	b: &[solver::View<bool>],
-	exact: bool,
-) -> Result<Vec<solver::View<bool>>, LoweringError> {
-	debug_assert_eq!(a.len(), b.len(), "the runs of a merge are of equal length");
-	if let (&[a], &[b]) = (a, b) {
-		let (hi, lo) = compared(slv, a, b, exact)?;
-		return Ok(vec![hi, lo]);
-	}
-	let every_other = |run: &[solver::View<bool>], from: usize| {
-		run.iter().skip(from).step_by(2).copied().collect_vec()
-	};
-	let evens = simplified_merge(slv, &every_other(a, 0), &every_other(b, 0), exact)?;
-	let odds = simplified_merge(slv, &every_other(a, 1), &every_other(b, 1), exact)?;
-	let mut out = Vec::with_capacity(a.len() + 1);
-	out.push(evens[0]);
-	for (&x, &y) in evens[1..].iter().zip(&odds) {
-		let (hi, lo) = compared(slv, x, y, exact)?;
-		out.push(hi);
-		out.push(lo);
+	if !truncated {
+		out.push(odds[odds.len() - 1]);
 	}
 	Ok(out)
 }
@@ -296,7 +286,7 @@ fn sorted(
 	let (left, right) = lits.split_at(lits.len() / 2);
 	let left = sorted(slv, left, exact)?;
 	let right = sorted(slv, right, exact)?;
-	merged(slv, &left, &right, exact)
+	merged(slv, &left, &right, exact, false)
 }
 
 /// The literals of `lits`, padded to a power of two with literals that cannot
@@ -581,17 +571,17 @@ mod tests {
 	/// A bound below the literals at most four wide, plain and half reified.
 	fn expect_encoded(encoding: CardinalityEncoding, reified: bool, expected: Expect) {
 		let mut prb = Model::default();
-		let mut vars = prb.new_bool_decisions(4);
-		let sum = vars[0] * 1 + vars[1] * 1 + vars[2] * 1 + vars[3] * 1;
+		let mut decisions = prb.new_bool_decisions(4);
+		let sum = decisions[0] * 1 + decisions[1] * 1 + decisions[2] * 1 + decisions[3] * 1;
 		if reified {
 			let r = prb.new_bool_decision();
-			vars.push(r);
+			decisions.push(r);
 			prb.linear(sum).le(2).implied_by(r).post().unwrap();
 		} else {
 			prb.linear(sum).le(2).post().unwrap();
 		}
 		prb.expect_solutions_encoded_with(
-			&vars,
+			&decisions,
 			EncodeLevel::Cardinality,
 			AtMostOneEncoding::Ladder,
 			encoding,
@@ -679,45 +669,35 @@ mod tests {
 	/// position.
 	#[test]
 	fn test_encode_bool_count_matches_propagators() {
-		let solutions = |n: usize, lo: IntVal, hi: IntVal, reified: bool, count: bool| {
+		let check = |n: usize, lo: IntVal, hi: IntVal, reified: bool| {
 			let mut prb = Model::default();
 			let lits = prb.new_bool_decisions(n);
 			let y = prb.new_int_decision(lo..=hi);
 			let sum = lits[2..]
 				.iter()
 				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
-			let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
-			vars.push(ModelView::from(y));
+			let mut decisions = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+			decisions.push(ModelView::from(y));
 			let posted = if reified {
 				let r = prb.new_bool_decision();
-				vars.push(ModelView::from(r));
+				decisions.push(ModelView::from(r));
 				prb.linear(sum).eq(y).implied_by(r).post()
 			} else {
 				prb.linear(sum).eq(y).post()
 			};
-			// A model the builder already refuses has no solutions to compare,
-			// and it refuses it before either level is reached.
-			if posted.is_err() {
-				return None;
+			// A model the builder already refuses has no solutions to compare.
+			if posted.is_ok() {
+				assert_eq!(
+					prb.solutions_lowered_count(&decisions),
+					prb.solutions_lowered(
+						&decisions,
+						EncodeLevel::None,
+						Lowerer::DEFAULT_ENCODE_AMO,
+						Lowerer::DEFAULT_ENCODE_PB
+					),
+					"n = {n}, y in {lo}..={hi}, reified = {reified}"
+				);
 			}
-			let Ok((mut slv, map)): Result<(Solver, _), _> =
-				prb.lower().encode_count(count).to_solver()
-			else {
-				return None;
-			};
-			let vars = vars
-				.into_iter()
-				.map(|v| map.get_any(&mut slv, v))
-				.collect_vec();
-			let mut solns = Vec::new();
-			let status = slv
-				.solve()
-				.all_solutions(vars.clone())
-				.collect_solutions_in(vars, &mut solns)
-				.satisfy();
-			assert_eq!(status, Status::Complete);
-			solns.sort();
-			Some(solns)
 		};
 		// A half-reified constraint that does not hold leaves every literal
 		// free, so its enumeration is the whole cube and only the widths that
@@ -744,18 +724,11 @@ mod tests {
 					.flat_map(|n| [(0, 2), (1, 2), (0, 3)].map(|(lo, hi)| (n, lo, hi, false))),
 			);
 		for (n, lo, hi, reify) in cases {
-			if lo > hi {
-				continue;
-			}
-			for reified in [false, true] {
-				if reified && !reify {
-					continue;
+			if lo <= hi {
+				check(n, lo, hi, false);
+				if reify {
+					check(n, lo, hi, true);
 				}
-				assert_eq!(
-					solutions(n, lo, hi, reified, false),
-					solutions(n, lo, hi, reified, true),
-					"n = {n}, y in {lo}..={hi}, reified = {reified}"
-				);
 			}
 		}
 	}
@@ -1186,7 +1159,7 @@ mod tests {
 
 		let lower = |budget: usize| {
 			let mut prb = Model::default();
-			let mut vars = Vec::new();
+			let mut decisions = Vec::new();
 			for _ in 0..COUNTS {
 				let lits = prb.new_bool_decisions(WIDTH);
 				let y = prb.new_int_decision(0..=IntVal::try_from(WIDTH).unwrap());
@@ -1194,8 +1167,8 @@ mod tests {
 					.iter()
 					.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
 				prb.linear(sum).eq(y).post().unwrap();
-				vars.extend(lits.iter().map(|&l| ModelView::from(l)));
-				vars.push(ModelView::from(y));
+				decisions.extend(lits.iter().map(|&l| ModelView::from(l)));
+				decisions.push(ModelView::from(y));
 			}
 			let (mut slv, map): (Solver, _) = prb
 				.lower()
@@ -1204,15 +1177,15 @@ mod tests {
 				.to_solver()
 				.unwrap();
 			let propagators = slv.init_statistics().propagators;
-			let vars = vars
+			let decisions = decisions
 				.into_iter()
 				.map(|v| map.get_any(&mut slv, v))
 				.collect_vec();
 			let mut solns = Vec::new();
 			let status = slv
 				.solve()
-				.all_solutions(vars.clone())
-				.collect_solutions_in(vars, &mut solns)
+				.all_solutions(decisions.clone())
+				.collect_solutions_in(decisions, &mut solns)
 				.satisfy();
 			assert_eq!(status, Status::Complete);
 			solns.sort();
@@ -1413,64 +1386,49 @@ mod tests {
 	/// the only one that reaches a combination nobody thought to write down.
 	#[test]
 	fn test_encode_count_matches_propagators() {
-		let solutions = |scale: IntVal,
-		                 lo: IntVal,
-		                 hi: IntVal,
-		                 n: usize,
-		                 rhs: IntVal,
-		                 equality: bool,
-		                 count: bool| {
-			let mut prb = Model::default();
-			let bools = (0..n).map(|_| prb.new_bool_decision()).collect_vec();
-			let y = prb.new_int_decision(lo..=hi);
-			let mut sum = bools[0] * 1 + y * scale;
-			for &b in &bools[1..] {
-				sum += b * 1;
-			}
-			let builder = prb.linear(sum);
-			// A right-hand side the terms cannot reach is refused at posting,
-			// and there is no encoding to compare on a model that never lowers.
-			if if equality {
-				builder.eq(rhs).post()
-			} else {
-				builder.le(rhs).post()
-			}
-			.is_err()
-			{
-				return None;
-			}
-			let vars = bools
-				.into_iter()
-				.map(ModelView::from)
-				.chain([ModelView::from(y)])
-				.collect_vec();
-			let (mut slv, map): (Solver, _) = prb.lower().encode_count(count).to_solver().ok()?;
-			let vars = vars
-				.iter()
-				.map(|v| map.get_any(&mut slv, v.clone()))
-				.collect_vec();
-			let mut solns = Vec::new();
-			let status = slv
-				.solve()
-				.all_solutions(vars.clone())
-				.collect_solutions_in(vars, &mut solns)
-				.satisfy();
-			assert_eq!(status, Status::Complete);
-			solns.sort();
-			Some(solns)
-		};
+		let check =
+			|scale: IntVal, lo: IntVal, hi: IntVal, n: usize, rhs: IntVal, equality: bool| {
+				let mut prb = Model::default();
+				let bools = (0..n).map(|_| prb.new_bool_decision()).collect_vec();
+				let y = prb.new_int_decision(lo..=hi);
+				let mut sum = bools[0] * 1 + y * scale;
+				for &b in &bools[1..] {
+					sum += b * 1;
+				}
+				let builder = prb.linear(sum);
+				let posted = if equality {
+					builder.eq(rhs).post()
+				} else {
+					builder.le(rhs).post()
+				};
+				// A right-hand side the terms cannot reach is refused at
+				// posting, and there is no encoding to compare on a model
+				// that never lowers.
+				if posted.is_ok() {
+					let decisions = bools
+						.into_iter()
+						.map(ModelView::from)
+						.chain([ModelView::from(y)])
+						.collect_vec();
+					assert_eq!(
+						prb.solutions_lowered_count(&decisions),
+						prb.solutions_lowered(
+							&decisions,
+							EncodeLevel::None,
+							Lowerer::DEFAULT_ENCODE_AMO,
+							Lowerer::DEFAULT_ENCODE_PB
+						),
+						"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
+					);
+				}
+			};
 		for n in 2..=4 {
 			for scale in [-2, -1, 1, 2] {
 				for lo in -2..=1 {
 					for width in 0..=3 {
 						for rhs in -2..=4 {
 							for equality in [true, false] {
-								let hi = lo + width;
-								assert_eq!(
-									solutions(scale, lo, hi, n, rhs, equality, false),
-									solutions(scale, lo, hi, n, rhs, equality, true),
-									"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
-								);
+								check(scale, lo, lo + width, n, rhs, equality);
 							}
 						}
 					}

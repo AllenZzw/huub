@@ -292,7 +292,7 @@ fn bool_count_shape(
 }
 
 /// The coefficient a term carries, or [`None`] when it is a constant.
-pub(crate) fn term_scale(t: &solver::View<IntVal>) -> Option<IntVal> {
+fn term_scale(t: &solver::View<IntVal>) -> Option<IntVal> {
 	match t.0 {
 		IntView::Const(_) => None,
 		IntView::Bool(v) => Some(v.scale.get()),

@@ -58,7 +58,7 @@ use crate::{
 /// each call. The lookups this shape comes from index arrays of at most a few
 /// thousand cells; a packed term wider than that is a lexicographic objective
 /// or similar, where holes are not worth the cost.
-pub(crate) const ENCODE_LIMIT: DoubleIntVal = 4096;
+const ENCODE_LIMIT: DoubleIntVal = 4096;
 
 /// The greatest number of values `x` or `y` may range over for the domain
 /// consistent propagator to be posted.
@@ -126,15 +126,15 @@ pub struct IntLinearInjectiveDomain<IV> {
 /// The normal form `v = d·x + y` of an injective ternary row, with `y` in
 /// `0..d`, as views over the solver's decisions.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct NormalForm {
+struct NormalForm {
 	/// The multiplier of `x`, at least two.
-	pub(crate) d: IntVal,
+	d: IntVal,
 	/// The packed term.
-	pub(crate) v: solver::View<IntVal>,
+	v: solver::View<IntVal>,
 	/// The term under the multiplier.
-	pub(crate) x: solver::View<IntVal>,
+	x: solver::View<IntVal>,
 	/// The term that selects within a row of the multiplier.
-	pub(crate) y: solver::View<IntVal>,
+	y: solver::View<IntVal>,
 }
 
 /// State a normalized three-term equality that takes the injective shape as
@@ -666,7 +666,7 @@ impl NormalForm {
 	/// when `y` is fixed, or when a shift that makes the equality exact does
 	/// not fit an `IntVal`. Whether the result is a row the treatments accept
 	/// is a separate check, made when one is posted.
-	pub(crate) fn from_terms<E>(
+	fn from_terms<E>(
 		solver: &E,
 		terms: &[solver::View<IntVal>],
 		roles: InjectiveRoles,
@@ -903,10 +903,10 @@ mod tests {
 		solns
 	}
 
-	/// Explanations under conflict analysis: two rows share `x` and pack their
-	/// own `y`, the four selectors and keys must differ, and the least `x`
-	/// that admits it is only proved through the reasons the propagator
-	/// builds.
+	/// Explanations under conflict analysis, for the domain propagator and the
+	/// bounds propagator: two rows share `x` and pack their own `y`, the four
+	/// selectors and keys must differ, and the least `x` that admits it is only
+	/// proved through the reasons the propagator builds.
 	#[test]
 	#[traced_test]
 	fn explanations() {
@@ -931,21 +931,26 @@ mod tests {
 				}
 			}
 		}
-		let (mut slv, vx, vy1, vv1) = solver_with(x, y.clone(), v1);
-		let mut decision = |dom: IntSet| {
-			slv.new_int_decision(dom)
-				.order_literals(LiteralStrategy::Eager)
-				.direct_literals(LiteralStrategy::Eager)
-				.view()
-		};
-		let vy2 = decision(y);
-		let vv2 = decision(v2);
-		assert!(IntLinearInjectiveDomain::post(&mut slv, vx, vy1, vv1, d));
-		assert!(IntLinearInjectiveDomain::post(&mut slv, vx, vy2, vv2, d));
-		IntUniqueDomain::post(&mut slv, vec![vy1, vy2, vv1, vv2]);
-		let (status, opt) = slv.solve().minimize(vx);
-		assert_eq!(status, Status::Complete);
-		assert_eq!(opt, brute);
+		for post in [
+			IntLinearInjectiveDomain::post::<Solver>,
+			IntLinearInjectiveBounds::post::<Solver>,
+		] {
+			let (mut slv, vx, vy1, vv1) = solver_with(x.clone(), y.clone(), v1.clone());
+			let mut decision = |dom: IntSet| {
+				slv.new_int_decision(dom)
+					.order_literals(LiteralStrategy::Eager)
+					.direct_literals(LiteralStrategy::Eager)
+					.view()
+			};
+			let vy2 = decision(y.clone());
+			let vv2 = decision(v2.clone());
+			assert!(post(&mut slv, vx, vy1, vv1, d));
+			assert!(post(&mut slv, vx, vy2, vv2, d));
+			IntUniqueDomain::post(&mut slv, vec![vy1, vy2, vv1, vv2]);
+			let (status, opt) = slv.solve().minimize(vx);
+			assert_eq!(status, Status::Complete);
+			assert_eq!(opt, brute);
+		}
 	}
 
 	/// One pass removes the values of `x` and `y` that no value of `v` reaches,
@@ -1189,49 +1194,6 @@ mod tests {
 		);
 	}
 
-	/// The explanations of the bounds propagator under conflict analysis, on
-	/// the instance of `explanations`.
-	#[test]
-	#[traced_test]
-	fn ternary_bounds_explanations() {
-		let d = 4;
-		let x = IntSet::from(0..=3);
-		let y = IntSet::from(0..=3);
-		let v1 = IntSet::from_iter([1..=1, 4..=5, 9..=9, 14..=14]);
-		let v2 = IntSet::from_iter([1..=3, 6..=6, 9..=9, 13..=15]);
-		let mut brute: Option<IntVal> = None;
-		for p in x.iter().flatten() {
-			for q1 in y.iter().flatten() {
-				for q2 in y.iter().flatten() {
-					let k1 = d * p + q1;
-					let k2 = d * p + q2;
-					let keys = [q1, q2, k1, k2];
-					if v1.iter().flatten().contains(&k1)
-						&& v2.iter().flatten().contains(&k2)
-						&& keys.iter().unique().count() == keys.len()
-					{
-						brute = Some(brute.map_or(p, |b| b.min(p)));
-					}
-				}
-			}
-		}
-		let (mut slv, vx, vy1, vv1) = solver_with(x, y.clone(), v1);
-		let mut decision = |dom: IntSet| {
-			slv.new_int_decision(dom)
-				.order_literals(LiteralStrategy::Eager)
-				.direct_literals(LiteralStrategy::Eager)
-				.view()
-		};
-		let vy2 = decision(y);
-		let vv2 = decision(v2);
-		assert!(IntLinearInjectiveBounds::post(&mut slv, vx, vy1, vv1, d));
-		assert!(IntLinearInjectiveBounds::post(&mut slv, vx, vy2, vv2, d));
-		IntUniqueDomain::post(&mut slv, vec![vy1, vy2, vv1, vv2]);
-		let (status, opt) = slv.solve().minimize(vx);
-		assert_eq!(status, Status::Complete);
-		assert_eq!(opt, brute);
-	}
-
 	/// The bounds propagator and the two general bounds propagators reach the
 	/// same bounds at the root and the same solution sets, on every instance
 	/// of the oracle and on rows where `y` does not span `0..d`.
@@ -1326,8 +1288,6 @@ mod tests {
 		}
 	}
 
-	/// Every small weighted sum that holds a group of like terms, checked with
-	/// the like terms gathered by each rule against the same constraint left
 	/// The injective ternary rows a model produces reach the domain consistent
 	/// propagator through the lowering option, and agree with the bounds
 	/// propagators on every solution: the plain lookup, a scaled `y` with

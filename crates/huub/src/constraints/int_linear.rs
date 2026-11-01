@@ -78,8 +78,8 @@ type DoubleIntVal = i128;
 /// Representation of an integer linear constraint within a model.
 ///
 /// This constraint enforces that a sum of (linear transformations of) integer
-/// decision variables is less than, equal, or not equal to a constant value, or
-/// the implication or reification or whether this is so.
+/// decision variables is less than or equal to, equal to, or not equal to a
+/// constant value, or the implication or reification of whether this is so.
 #[derive(Clone, Debug, DeepClone, Eq, Hash, PartialEq)]
 pub struct IntLinear<OF: OverflowMode> {
 	/// The integer linear terms that are being summed.
@@ -528,7 +528,7 @@ where
 							return Err(ctx.declare_conflict(NO_REASON));
 						}
 						Err(_) => {
-							debug_assert!(new_lb < IntVal::MAX.into());
+							debug_assert!(new_lb < IntVal::MIN.into());
 						}
 					}
 				}
@@ -653,14 +653,14 @@ where
 	}
 }
 
-/// Possible operators that can be used for in a linear constraint.
+/// Possible operators that can be used in a linear constraint.
 #[derive(Clone, Copy, Debug, DeepClone, Eq, Hash, PartialEq)]
 pub(crate) enum LinComparator {
-	/// Sum is equal to the constant
+	/// Sum is equal to the constant.
 	Equal,
-	/// Sum is less than or equal to the constant
+	/// Sum is less than or equal to the constant.
 	LessEq,
-	/// Sum is not equal to the constant
+	/// Sum is not equal to the constant.
 	NotEqual,
 }
 
@@ -739,9 +739,9 @@ enum NormalizedRhs {
 /// Reification possibilities for a linear constraint.
 #[derive(Clone, Copy, Debug, DeepClone, Eq, Hash, PartialEq)]
 pub(crate) enum Reification {
-	/// The constraint is half-reified by the given [`BoolDecision`].
+	/// The constraint is half-reified by the given Boolean view.
 	ImpliedBy(model::View<bool>),
-	/// The constraint is reified by the given [`BoolDecision`].
+	/// The constraint is reified by the given Boolean view.
 	ReifiedBy(model::View<bool>),
 }
 
@@ -912,13 +912,7 @@ mod tests {
 				.post()
 				.unwrap();
 			let (slv, _): (Solver, _) = prb.lower().linear_scheduling(option).to_solver().unwrap();
-			let propagators = slv
-				.engine
-				.borrow()
-				.propagators
-				.iter()
-				.map(|p| format!("{p:?}"))
-				.collect_vec();
+			let propagators = propagator_names(&slv);
 			assert_eq!(propagators.len(), 1, "{option:?} {own:?}");
 			assert!(
 				propagators[0].contains(expected),

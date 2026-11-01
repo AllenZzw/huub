@@ -375,6 +375,13 @@ mod tests {
 		solver::{IntLitMeaning, LiteralStrategy, Solver, View},
 	};
 
+	/// Fresh Boolean terms with coefficient one.
+	fn bools(slv: &mut Solver, n: usize) -> Vec<View<IntVal>> {
+		(0..n)
+			.map(|_| View::from(slv.new_bool_decision()) * 1)
+			.collect()
+	}
+
 	/// Once the sum of the maxima fits under the right-hand side the constraint
 	/// is entailed, and a propagator that tracks the maxima must stop
 	/// scheduling itself.
@@ -456,12 +463,6 @@ mod tests {
 	#[test]
 	#[traced_test]
 	fn slack_attributes_boolean_fixings() {
-		let bools = |slv: &mut Solver, n: usize| -> Vec<View<IntVal>> {
-			(0..n)
-				.map(|_| View::from(slv.new_bool_decision()) * 1)
-				.collect()
-		};
-
 		// Plenty of room: neither a literal fixed true nor one fixed false can
 		// let anything be pruned.
 		let mut slv = Solver::default();
@@ -523,12 +524,6 @@ mod tests {
 	#[test]
 	#[traced_test]
 	fn slack_entailment_attributes_boolean_fixings() {
-		let bools = |slv: &mut Solver, n: usize| -> Vec<View<IntVal>> {
-			(0..n)
-				.map(|_| View::from(slv.new_bool_decision()) * 1)
-				.collect()
-		};
-
 		// `a + b + c <= 1`: with `a` false the row is not yet entailed, so `b`
 		// true has to fix `c` false. Counting the fixing of `a` twice would
 		// declare the row entailed and lose that propagation.

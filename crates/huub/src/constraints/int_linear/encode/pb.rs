@@ -92,10 +92,11 @@ struct ModuloSums {
 /// Encode that the weighted literals in `terms` sum to at most `bound`, with
 /// the network that `encoding` selects.
 ///
-/// Both networks are binary trees over the terms whose nodes carry decisions
-/// for the sum their own literals reach, raised by whichever pair of values
-/// below them reaches it, and both refuse the values past the bound at the
-/// root. As in
+/// The two totalizers are binary trees over the terms whose nodes carry
+/// decisions for the sum their own literals reach, raised by whichever pair of
+/// values below them reaches it, and both refuse the values past the bound at
+/// the root. The diagram ([`bdd`]) and the sequential weight counter ([`swc`])
+/// are stated by their own functions. As in
 /// [`at_most_k`](crate::constraints::int_linear::encode::at_most_k), only the
 /// forward direction is stated and only the refusal is conditional on the
 /// reification.
@@ -114,7 +115,7 @@ struct ModuloSums {
 /// beside a remainder past its remainder. Each of its two parts is about the
 /// square root of the bound wide, so a node costs about the bound rather than
 /// its square.
-pub(crate) fn at_most_weighted(
+pub(super) fn at_most_weighted(
 	slv: &mut LoweringContext<'_>,
 	terms: &[(solver::View<bool>, DoubleIntVal)],
 	bound: DoubleIntVal,
@@ -301,7 +302,7 @@ fn ceil_sqrt(n: DoubleIntVal) -> DoubleIntVal {
 /// less the pairs that raise the constant at zero and state nothing. It is a
 /// bound rather than a count only because a clause the solver finds satisfied
 /// at posting for any other reason is not kept.
-pub(crate) fn clauses(
+pub(super) fn clauses(
 	weights: &[DoubleIntVal],
 	bound: DoubleIntVal,
 	encoding: PseudoBooleanEncoding,
@@ -349,7 +350,7 @@ pub(crate) fn clauses(
 /// Only two encoders can refuse a row: a diagram of weights without much
 /// structure holds more nodes than [`BDD_MAX_NODES`], and a sequential weight
 /// counter needs more decisions than [`SWC_MAX_DECISIONS`].
-pub(crate) fn fits(
+pub(super) fn fits(
 	weights: &[DoubleIntVal],
 	bound: DoubleIntVal,
 	encoding: PseudoBooleanEncoding,
@@ -733,7 +734,7 @@ mod tests {
 		let mut prb = Model::default();
 		let [a, b, c, d, r] = [0; 5].map(|_| prb.new_bool_decision());
 		let row = prb.linear(a * 1 + b * 2 + c * 3 + d * 2).le(4);
-		let vars = if reified {
+		let decisions = if reified {
 			row.implied_by(r).post().unwrap();
 			vec![a, b, c, d, r]
 		} else {
@@ -741,7 +742,7 @@ mod tests {
 			vec![a, b, c, d]
 		};
 		prb.expect_solutions_encoded_with(
-			&vars,
+			&decisions,
 			EncodeLevel::PseudoBoolean,
 			Lowerer::DEFAULT_ENCODE_AMO,
 			Lowerer::DEFAULT_ENCODE_CARD,
@@ -1165,8 +1166,8 @@ mod tests {
 							.fold(IntLinearExp::from(lits[0] * weights[0]), |acc, (&l, &w)| {
 								acc + l * w
 							});
-						let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
-						vars.extend(r.map(ModelView::from));
+						let mut decisions = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+						decisions.extend(r.map(ModelView::from));
 						let builder = prb.linear(sum);
 						let builder = if equality {
 							builder.eq(rhs)
@@ -1185,7 +1186,7 @@ mod tests {
 							continue;
 						}
 						let by_propagators = prb.solutions_lowered(
-							&vars,
+							&decisions,
 							EncodeLevel::None,
 							Lowerer::DEFAULT_ENCODE_AMO,
 							Lowerer::DEFAULT_ENCODE_PB,
@@ -1194,7 +1195,7 @@ mod tests {
 							assert_eq!(
 								by_propagators,
 								prb.solutions_lowered(
-									&vars,
+									&decisions,
 									EncodeLevel::PseudoBoolean,
 									Lowerer::DEFAULT_ENCODE_AMO,
 									pb

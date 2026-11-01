@@ -22,7 +22,7 @@ use std::iter;
 
 use itertools::Itertools;
 
-pub(crate) use self::{
+use self::{
 	amo::{at_most_one, clauses as amo_clauses, exactly_one},
 	cardinality::{
 		at_most_decision, at_most_k, clauses as at_most_k_clauses, decision_clauses, equal_decision,
@@ -49,7 +49,7 @@ use crate::{
 /// ask for the converse to the propagators by construction rather than by a
 /// check that could be forgotten.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Forward(Option<solver::View<bool>>);
+struct Forward(Option<solver::View<bool>>);
 
 /// The way a constraint being encoded is reified.
 ///
@@ -149,7 +149,7 @@ fn compared(
 ///
 /// An empty `lits` states nothing, which under [`Reified::Equivalent`] still
 /// fixes the reification to true.
-pub(crate) fn conjunction(
+fn conjunction(
 	slv: &mut LoweringContext<'_>,
 	lits: impl IntoIterator<Item = solver::View<bool>> + Clone,
 	reif: Reified,
@@ -169,7 +169,7 @@ pub(crate) fn conjunction(
 ///
 /// An empty `lits` cannot hold, so it is a conflict when the constraint is
 /// unconditional, and fixes the reification to false otherwise.
-pub(crate) fn disjunction(
+fn disjunction(
 	slv: &mut LoweringContext<'_>,
 	lits: impl IntoIterator<Item = solver::View<bool>> + Clone,
 	reif: Reified,
@@ -206,7 +206,7 @@ fn one_of_admitted(
 /// limit on it is set, because pricing a pseudo-Boolean constraint walks the
 /// sums its totalizer would reach. The ratio is compared cross-multiplied so
 /// that no division rounds it.
-pub(crate) fn row_admitted(
+fn row_admitted(
 	slv: &LoweringContext<'_>,
 	n: usize,
 	bound: DoubleIntVal,
@@ -229,12 +229,12 @@ pub(crate) fn row_admitted(
 ///
 /// The conversion only fails past the range of the wide type, which no term
 /// count reaches, and saturating there keeps the comparison sound.
-pub(crate) fn wide(n: usize) -> DoubleIntVal {
+fn wide(n: usize) -> DoubleIntVal {
 	DoubleIntVal::try_from(n).unwrap_or(DoubleIntVal::MAX)
 }
 
 /// Encode that `a` and `b` take the same value.
-pub(crate) fn xnor(
+fn xnor(
 	slv: &mut LoweringContext<'_>,
 	a: solver::View<bool>,
 	b: solver::View<bool>,
@@ -251,7 +251,7 @@ pub(crate) fn xnor(
 }
 
 /// Encode that exactly one of `a` and `b` holds.
-pub(crate) fn xor(
+fn xor(
 	slv: &mut LoweringContext<'_>,
 	a: solver::View<bool>,
 	b: solver::View<bool>,
@@ -280,7 +280,7 @@ impl Forward {
 impl Reified {
 	/// This reification as one that asks only for the constraint to follow from
 	/// it, or [`None`] when it asks for the converse direction as well.
-	pub(crate) fn forward(self) -> Option<Forward> {
+	fn forward(self) -> Option<Forward> {
 		match self {
 			Reified::Equivalent(_) => None,
 			Reified::Implied(_) | Reified::Plain => Some(Forward(self.guard())),
@@ -460,10 +460,10 @@ pub(crate) fn encode_bool_shape(
 				let pb = slv.encode_pb();
 				let equality = comparator == LinComparator::Equal;
 				let total: DoubleIntVal = weighted.iter().map(|&(_, w)| w).sum();
+				let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
 				// An equality is two totalizers, one over the literals and one
 				// over their negations, and is priced as both.
 				let clauses = || {
-					let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
 					at_most_weighted_clauses(&weights, bound, pb)
 						+ if equality {
 							at_most_weighted_clauses(&weights, total - bound, pb)
@@ -471,7 +471,6 @@ pub(crate) fn encode_bool_shape(
 							0
 						}
 				};
-				let weights = weighted.iter().map(|&(_, w)| w).collect_vec();
 				let buildable =
 					fits(&weights, bound, pb) && (!equality || fits(&weights, total - bound, pb));
 				if buildable && row_admitted(slv, weighted.len(), bound, total, clauses) {
@@ -633,7 +632,7 @@ pub(crate) fn encode_bool_count(
 ///
 /// [`None`] where a bound below one leaves every literal forced, which the
 /// clause-level shapes state without a network and this one has no output for.
-pub(crate) fn count_reading(
+fn count_reading(
 	n: usize,
 	lo: DoubleIntVal,
 	hi: DoubleIntVal,

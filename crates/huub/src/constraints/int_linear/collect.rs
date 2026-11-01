@@ -130,7 +130,7 @@ pub(crate) fn equal_all(
 /// all. A group that holds every term of the constraint is not gathered, since
 /// the residual would only rename the sum. A group whose least or greatest sum
 /// does not fit an `IntVal` is not gathered either.
-pub(crate) fn equal_all_coefficients(entries: &[Entry], n_terms: usize, min: usize) -> Vec<IntVal> {
+fn equal_all_coefficients(entries: &[Entry], n_terms: usize, min: usize) -> Vec<IntVal> {
 	let min = min.max(2);
 	let mut by_coefficient: BTreeMap<IntVal, (usize, Option<IntVal>, Option<IntVal>)> =
 		BTreeMap::new();
@@ -226,7 +226,7 @@ pub(crate) fn equal_bool(
 /// a decision, so neither is gathered. One integer term beside a scaled count
 /// is gathered, because the count into the sum decision is then the shape
 /// that the residual `c·y + a·x ⋈ k` can no longer be.
-pub(crate) fn equal_coefficients(scales: &[IntVal], ints: usize, min: usize) -> Vec<IntVal> {
+fn equal_coefficients(scales: &[IntVal], ints: usize, min: usize) -> Vec<IntVal> {
 	let min = min.max(2);
 	let mut by_coefficient: BTreeMap<IntVal, usize> = BTreeMap::new();
 	for &scale in scales {
@@ -337,6 +337,8 @@ mod tests {
 		assert_eq!(equal_coefficients(&[2, 3, 3], 0, 1), vec![3]);
 	}
 
+	/// Every small weighted sum that holds a group of like terms, checked with
+	/// the like terms gathered by each rule against the same constraint left
 	/// as it is: once with the definitional equalities left to their
 	/// propagators, and once with the counts among them stated into the sum
 	/// decisions by the cardinality networks.

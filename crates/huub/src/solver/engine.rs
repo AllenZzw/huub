@@ -1244,16 +1244,17 @@ mod tests {
 		propagate_min: Option<IntVal>,
 	}
 
-	/// The same contract for a bound moved by a propagator, which reaches the
-	/// advisor through the propagation queue rather than directly.
+	/// A subscription on the minimum is advised with the minimum the change
+	/// replaced when a propagator moved the bound, which reaches the advisor
+	/// through the propagation queue.
 	#[test]
 	fn advice_chains_for_propagator_driven_change() {
 		let (mut slv, _, advice) = min_recorder(Some(3));
 
 		let (mut actions, mut engine) = slv.as_parts_mut();
 		let lit = ExternalPropagator::propagate(&mut *engine, &mut actions).unwrap();
-		// The bound is already enacted, so the pre-change minimum has to have been
-		// recorded when the propagation was queued.
+		// The bound is already enacted, so the pre-change minimum has to have
+		// been recorded when the propagation was queued.
 		assert!(advice.borrow().is_empty());
 		ExternalPropagator::notify_assignment(&mut *engine, &[lit]);
 
@@ -1262,7 +1263,7 @@ mod tests {
 
 	/// A subscription on a single bound must be advised in terms of that bound,
 	/// with the value the change replaced, even when the change fixed the
-	/// variable outright. Covers a bound moved by the SAT solver.
+	/// decision outright. Covers a bound moved by the SAT solver.
 	#[test]
 	fn advice_chains_for_sat_driven_change() {
 		let (mut slv, view, advice) = min_recorder(None);
@@ -1274,8 +1275,9 @@ mod tests {
 
 		let (_, mut engine) = slv.as_parts_mut();
 		ExternalPropagator::notify_assignment(&mut *engine, &[ge_2.0]);
-		// Fixing the variable moves only the maximum, but the advice must still
-		// describe the minimum, which the second step then raises.
+		// Fixing the decision at its maximum is an event of fixing, but the
+		// advice must still describe the minimum, which this step raises from
+		// 2 to 4.
 		ExternalPropagator::notify_assignment(&mut *engine, &[eq_4.0]);
 
 		let advice = advice.borrow();

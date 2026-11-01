@@ -103,7 +103,7 @@ impl IntLinearNotEqImpValue<OverflowPossible, solver::View<IntVal>, Decision<boo
 
 		if IntLinear::can_overflow(solver, &vars) || IntVal::try_from(violation).is_err() {
 			solver.add_propagator(Box::new(IntLinearNotEqImpValue::<OverflowPossible, _, _> {
-				terms: vars.clone(),
+				terms: vars,
 				violation,
 				num_free,
 				reification,
@@ -111,7 +111,7 @@ impl IntLinearNotEqImpValue<OverflowPossible, solver::View<IntVal>, Decision<boo
 		} else {
 			solver.add_propagator(Box::new(
 				IntLinearNotEqImpValue::<OverflowImpossible, _, _> {
-					terms: vars.clone(),
+					terms: vars,
 					violation: violation as IntVal,
 					num_free,
 					reification,
@@ -159,14 +159,14 @@ impl IntLinearNotEqValue<OverflowPossible, solver::View<IntVal>> {
 
 		if IntLinear::can_overflow(solver, &vars) || IntVal::try_from(violation).is_err() {
 			solver.add_propagator(Box::new(IntLinearNotEqValue::<OverflowPossible, _> {
-				terms: vars.clone(),
+				terms: vars,
 				violation,
 				num_free,
 				reification: True,
 			}));
 		} else {
 			solver.add_propagator(Box::new(IntLinearNotEqValue::<OverflowImpossible, _> {
-				terms: vars.clone(),
+				terms: vars,
 				violation: violation as IntVal,
 				num_free,
 				reification: True,
@@ -179,8 +179,8 @@ impl<OF, IV, BV> IntLinearNotEqValueImpl<OF, IV, BV>
 where
 	OF: OverflowMode,
 {
-	/// Increment the number of decision variables that are fixed, returning
-	/// whether the propagator should now be enqueued.
+	/// Decrement the number of decision variables that are not yet fixed,
+	/// returning whether the propagator should now be enqueued.
 	fn decrement_num_free<Ctx>(&self, ctx: &mut Ctx) -> bool
 	where
 		Ctx: TrailingActions,
@@ -243,6 +243,7 @@ where
 		debug_assert_eq!(_event, IntEvent::Fixed);
 		self.decrement_num_free(ctx)
 	}
+
 	fn initialize(&mut self, ctx: &mut E::InitializationContext<'_>) {
 		ctx.set_priority(PriorityLevel::High);
 		for (i, v) in self.terms.iter().enumerate() {

@@ -63,7 +63,7 @@ use crate::{
 /// The clausal encoding that the at-most-one family is stated with, once
 /// [`EncodeLevel::AtMostOne`] asks for the family to be encoded at all.
 ///
-/// Both encodings state the same constraint and define their auxiliary
+/// All encodings state the same constraint and define their auxiliary
 /// decisions from the literals in both directions, so the choice changes the
 /// size of the formula and what the SAT solver can learn over it, but never the
 /// solutions.
@@ -559,7 +559,7 @@ pub(crate) struct LoweringOptions {
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
 /// [`EncodeLevel::PseudoBoolean`] asks for it to be encoded at all.
 ///
-/// Both encodings state the forward direction only and refuse the same sums,
+/// All encodings state the forward direction only and refuse the same sums,
 /// so the choice changes the size of the formula and what the SAT solver can
 /// learn over it, but never the solutions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

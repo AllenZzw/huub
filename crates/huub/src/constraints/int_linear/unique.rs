@@ -118,8 +118,9 @@ fn unique_assignment(p0: TermPart, p1: TermPart, rhs: DoubleIntVal) -> Option<Un
 		return Some(UniqueSolution::Unsatisfiable);
 	}
 
-	// The caller asks for equality literals on the terms, so the values are the
-	// decisions' read back through each term's own scale and offset.
+	// The caller asks for equality literals on the terms, so the values are
+	// those of the terms, which read the decisions back through their own
+	// scale and offset.
 	let (n, w) = (narrow.value(val)?, wide.value(wide_val)?);
 	Some(UniqueSolution::Assignment(if swapped {
 		[w, n]

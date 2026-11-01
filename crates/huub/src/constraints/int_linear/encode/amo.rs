@@ -14,7 +14,7 @@ use crate::{
 
 /// Encode that at most one literal in `lits` holds, with the network that
 /// `encoding` selects.
-pub(crate) fn at_most_one(
+pub(super) fn at_most_one(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	encoding: AtMostOneEncoding,
@@ -30,10 +30,10 @@ pub(crate) fn at_most_one(
 /// The clauses that [`at_most_one`] or, when `exactly`, [`exactly_one`] states
 /// over `n` literals with `encoding`, without stating any of them.
 ///
-/// Both networks are stated in full whatever the literals are, so the count
-/// is exact rather than a bound; it follows the construction below clause for
+/// Every network is stated in full whatever the literals are, so the count is
+/// exact rather than a bound; it follows the construction below clause for
 /// clause.
-pub(crate) fn clauses(n: usize, encoding: AtMostOneEncoding, exactly: bool) -> usize {
+pub(super) fn clauses(n: usize, encoding: AtMostOneEncoding, exactly: bool) -> usize {
 	let ladder = |n: usize, exactly: bool| 4 * n + if exactly { 2 } else { 0 };
 	match encoding {
 		AtMostOneEncoding::Ladder => ladder(n, exactly),
@@ -51,7 +51,7 @@ pub(crate) fn clauses(n: usize, encoding: AtMostOneEncoding, exactly: bool) -> u
 ///
 /// An empty `lits` cannot hold, so it is a conflict when the constraint is
 /// unconditional, and fixes the reification to false otherwise.
-pub(crate) fn exactly_one(
+pub(super) fn exactly_one(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
 	encoding: AtMostOneEncoding,
@@ -231,12 +231,6 @@ mod tests {
 		}
 	}
 
-	/// Every clause-level shape, at each of the three reifications, checked
-	/// against the solution set that the propagators produce for it.
-	///
-	/// The models are built so that `bool_shape` reaches the intended arm: the
-	/// terms are Boolean decisions with equal scales, so the bound counts
-	/// literals.
 	#[test]
 	fn test_encode_all_but_one() {
 		let mut prb = Model::default();
@@ -331,12 +325,16 @@ mod tests {
 	}
 
 	/// The price of the at-most-one family is the clause count that lowering
-	/// keeps, for both networks, both constraints, and every width up to one
+	/// keeps, for every encoding, both constraints, and every width up to one
 	/// past where the grid becomes the smaller network.
 	#[test]
 	fn test_encode_at_most_one_priced_exactly() {
 		for n in 3..=40 {
-			for amo in [AtMostOneEncoding::Ladder, AtMostOneEncoding::Product] {
+			for amo in [
+				AtMostOneEncoding::Ladder,
+				AtMostOneEncoding::Product,
+				AtMostOneEncoding::Bitwise,
+			] {
 				for exactly in [false, true] {
 					let mut prb = Model::default();
 					let lits = prb.new_bool_decisions(n);
@@ -680,10 +678,10 @@ mod tests {
 			.post()
 			.unwrap();
 		prb.linear(sum_of(&lits)).ge(29).post().unwrap();
-		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
-		vars.push(ModelView::from(r));
+		let mut decisions = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		decisions.push(ModelView::from(r));
 		prb.assert_solutions_encoded_by(
-			&vars,
+			&decisions,
 			EncodeLevel::AtMostOne,
 			AtMostOneEncoding::Product,
 			31,
@@ -707,10 +705,10 @@ mod tests {
 			.post()
 			.unwrap();
 		prb.linear(r * 1).ge(1).post().unwrap();
-		let mut vars = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
-		vars.push(ModelView::from(r));
+		let mut decisions = lits.iter().map(|&l| ModelView::from(l)).collect_vec();
+		decisions.push(ModelView::from(r));
 		prb.assert_solutions_encoded_by(
-			&vars,
+			&decisions,
 			EncodeLevel::AtMostOne,
 			AtMostOneEncoding::Product,
 			30,
@@ -790,32 +788,5 @@ mod tests {
     true, true, false, false
     true, true, true, false"#]],
 		);
-	}
-
-	#[test]
-	fn test_encode_at_most_one_bitwise_priced_exactly() {
-		for n in 3..=6 {
-			for exactly in [false, true] {
-				let mut prb = Model::default();
-				let lits = prb.new_bool_decisions(n);
-				let builder = prb.linear(sum_of(&lits));
-				if exactly {
-					builder.eq(1).post().unwrap();
-				} else {
-					builder.le(1).post().unwrap();
-				}
-				let (slv, _): (Solver, _) = prb
-					.lower()
-					.encode(EncodeLevel::AtMostOne)
-					.encode_amo(AtMostOneEncoding::Bitwise)
-					.to_solver()
-					.unwrap();
-				assert_eq!(
-					slv.init_statistics().clauses,
-					amo_clauses(n, AtMostOneEncoding::Bitwise, exactly),
-					"n = {n}, exactly = {exactly}"
-				);
-			}
-		}
 	}
 }

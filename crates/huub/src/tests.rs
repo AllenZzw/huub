@@ -410,22 +410,14 @@ impl Model {
 		level: EncodeLevel,
 		expected: Expect,
 	) {
-		assert_eq!(
-			self.solutions_lowered(
-				vars,
-				EncodeLevel::None,
-				Lowerer::DEFAULT_ENCODE_AMO,
-				Lowerer::DEFAULT_ENCODE_PB
-			),
-			self.solutions_lowered(
-				vars,
-				level,
-				Lowerer::DEFAULT_ENCODE_AMO,
-				Lowerer::DEFAULT_ENCODE_PB
-			),
-			"the encoding at {level:?} does not have the solutions of the propagators"
+		self.expect_solutions_encoded_with(
+			vars,
+			level,
+			Lowerer::DEFAULT_ENCODE_AMO,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			Lowerer::DEFAULT_ENCODE_PB,
+			expected,
 		);
-		self.expect_solutions(vars, expected);
 	}
 
 	/// [`Model::expect_solutions_encoded`] with every family stated by the
@@ -461,22 +453,14 @@ impl Model {
 		pb: PseudoBooleanEncoding,
 		expected: Expect,
 	) {
-		assert_eq!(
-			self.solutions_lowered(
-				vars,
-				EncodeLevel::None,
-				Lowerer::DEFAULT_ENCODE_AMO,
-				Lowerer::DEFAULT_ENCODE_PB
-			),
-			self.solutions_lowered(
-				vars,
-				EncodeLevel::PseudoBoolean,
-				Lowerer::DEFAULT_ENCODE_AMO,
-				pb
-			),
-			"the encoding by {pb:?} does not have the solutions of the propagators"
+		self.expect_solutions_encoded_with(
+			vars,
+			EncodeLevel::PseudoBoolean,
+			Lowerer::DEFAULT_ENCODE_AMO,
+			Lowerer::DEFAULT_ENCODE_CARD,
+			pb,
+			expected,
 		);
-		self.expect_solutions(vars, expected);
 	}
 
 	/// The sorted solutions over `vars` of the model lowered with the shapes up
