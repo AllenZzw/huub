@@ -80,6 +80,18 @@ pub struct IntLinearLessEqSlackImpl<OV: OverflowMode, IV, BV, const TRACK_MAX: b
 	/// is entailed while this is non-negative. Only maintained when
 	/// `TRACK_MAX`.
 	max_slack: Trailed<IntVal>,
+	/// For each term, the maximum that `max_slack` currently accounts for.
+	/// Only kept when `TRACK_MAX`, and empty otherwise.
+	///
+	/// `max_slack` must never be too large, because the constraint would then
+	/// be judged entailed and never run again. An advisor cannot rely on the
+	/// old value of a reported change to avoid that: the SAT solver can report
+	/// a literal again, for example a root literal after compacting its
+	/// variables, and the propagator itself brings `max_slack` up to date
+	/// from the current maxima, which already include changes that have been
+	/// enacted but are not yet reported. Moving `max_slack` from the maximum
+	/// that was accounted for to the current one makes every report idempotent.
+	max_accounted: Box<[Trailed<IntVal>]>,
 }
 
 impl<const TRACK_MAX: bool>
@@ -173,13 +185,24 @@ where
 			Some(ub_sum) => saturate(inner.max.into() - ub_sum),
 			None => IntVal::MIN,
 		});
-		// No propagation has happened yet, so the largest span is not yet known.
+		// No propagation has happened yet, so the largest span is not yet
+		// known.
 		let max_span = solver.new_trailed(IntVal::MAX);
+		let max_accounted = if TRACK_MAX {
+			inner
+				.terms
+				.iter()
+				.map(|v| solver.new_trailed(v.max(solver)))
+				.collect()
+		} else {
+			Box::default()
+		};
 		Self {
 			inner,
 			slack,
 			max_span,
 			max_slack,
+			max_accounted,
 		}
 	}
 
@@ -207,12 +230,12 @@ where
 		let _ = ctx.set_trailed(self.slack, saturate(self.inner.max.into() - lb_sum.into()));
 
 		if TRACK_MAX {
-			let ub_sum: DoubleIntVal = self
-				.inner
-				.terms
-				.iter()
-				.map(|v| DoubleIntVal::from(v.max(ctx)))
-				.sum();
+			let mut ub_sum = DoubleIntVal::default();
+			for (v, &accounted) in self.inner.terms.iter().zip(&self.max_accounted) {
+				let max = v.max(ctx);
+				let _ = ctx.set_trailed(accounted, max);
+				ub_sum += DoubleIntVal::from(max);
+			}
 			let _ = ctx.set_trailed(self.max_slack, saturate(self.inner.max.into() - ub_sum));
 		}
 	}
@@ -228,6 +251,27 @@ where
 		let shifted = DoubleIntVal::from(ctx.trailed(slack))
 			- (DoubleIntVal::from(current) - DoubleIntVal::from(previous));
 		let _ = ctx.set_trailed(slack, saturate(shifted));
+	}
+
+	/// Bring `max_slack` up to date with the current maximum of a term, from
+	/// the maximum that it accounted for.
+	///
+	/// A value that has saturated at [`IntVal::MIN`] only says that the sum of
+	/// the maxima is far above the right-hand side; the amount is lost. Moving
+	/// it up by the change of one term would make it larger than the exact
+	/// value, possibly non-negative, and the constraint would be judged
+	/// entailed while terms that still have an enormous maximum can violate it.
+	/// It stays saturated until [`Self::resync`] restores the exact value.
+	fn account_max<Ctx: TrailingActions>(&self, ctx: &mut Ctx, term: usize, current: IntVal) {
+		let accounted = self.max_accounted[term];
+		let previous = ctx.trailed(accounted);
+		if previous == current {
+			return;
+		}
+		let _ = ctx.set_trailed(accounted, current);
+		if ctx.trailed(self.max_slack) != IntVal::MIN {
+			Self::shift(ctx, self.max_slack, previous, current);
+		}
 	}
 
 	/// Whether the current slack allows any term to still be pruned, and the
@@ -265,8 +309,7 @@ where
 			// is only ever reported as becoming fixed and carries no value
 			// to attribute the change to. The two values the term can take
 			// are known, though, and the fixing has raised its minimum from
-			// the lesser of them to the value taken, and lowered its maximum
-			// from the greater of them to that value.
+			// the lesser of them to the value taken.
 			debug_assert_eq!(event, IntEvent::Fixed);
 			let (v0, v1) = (
 				term.transform_decision_val(0),
@@ -276,7 +319,7 @@ where
 			debug_assert_eq!(value, term.max(ctx));
 			Self::shift(ctx, self.slack, v0.min(v1), value);
 			if TRACK_MAX {
-				Self::shift(ctx, self.max_slack, v0.max(v1), value);
+				self.account_max(ctx, data as usize, value);
 			}
 			return self.should_enqueue(ctx);
 		};
@@ -285,7 +328,7 @@ where
 			IntEvent::LowerBound => Self::shift(ctx, self.slack, previous, term.min(ctx)),
 			IntEvent::UpperBound => {
 				debug_assert!(TRACK_MAX);
-				Self::shift(ctx, self.max_slack, previous, term.max(ctx));
+				self.account_max(ctx, data as usize, term.max(ctx));
 			}
 			e => unreachable!("advised of {e:?} by a bound subscription"),
 		}
@@ -328,8 +371,8 @@ where
 		skip(self, ctx)
 	)]
 	fn propagate(&mut self, ctx: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
-		// The maintained slack is brought up to date even when the constraint is
-		// switched off, so that it never has to be reasoned about as stale.
+		// The maintained slack is brought up to date even when the constraint
+		// is switched off, so that it never has to be reasoned about as stale.
 		let lb_sum: OF::Accumulator = self
 			.inner
 			.terms
@@ -411,8 +454,9 @@ mod tests {
 		slv.assign_int_lit(b, IntLitMeaning::Less(6));
 		assert!(!slv.propagator_enqueued(0));
 
-		// Without the entailment test the remaining slack of 7 would be below the
-		// largest span of 5, and the propagator would be scheduled for nothing.
+		// Without the entailment test the remaining slack of 7 would be below
+		// the largest span of 5, and the propagator would be scheduled for
+		// nothing.
 		slv.assign_int_lit(a, IntLitMeaning::GreaterEq(5));
 		assert!(!slv.propagator_enqueued(0));
 	}
@@ -425,8 +469,8 @@ mod tests {
 	fn slack_prunes_across_domain_gaps() {
 		for slack in [false, true] {
 			let mut slv = Solver::default();
-			// `a` has a hole: tightening its maximum to anything below 10 collapses
-			// it to 0, well below the requested bound.
+			// `a` has a hole: tightening its maximum to anything below 10
+			// collapses it to 0, well below the requested bound.
 			let a = slv
 				.new_int_decision(IntSet::from_iter([0..=0, 10..=10]))
 				.order_literals(LiteralStrategy::Eager)
@@ -549,6 +593,50 @@ mod tests {
 		slv.assign_int_lit(t[1], IntLitMeaning::Eq(0));
 		slv.assign_int_lit(t[2], IntLitMeaning::Eq(1));
 		assert!(!slv.propagator_enqueued(0));
+	}
+
+	/// The SAT solver can report a literal that is already fixed a second time,
+	/// for example the literal CaDiCaL keeps on its root trail when it compacts
+	/// its variables, and that must not move the entailment slack again.
+	#[test]
+	#[traced_test]
+	fn slack_entailment_repeated_report_is_idempotent() {
+		let mut slv = Solver::default();
+		let t = bools(&mut slv, 3);
+		IntLinearLessEqSlack::<_, _, true>::post(&mut slv, t.clone(), 1, LinearExplanation::Tight);
+		let _ = slv.propagate_next().unwrap();
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
+		slv.assign_int_lit(t[0], IntLitMeaning::Eq(0));
+		slv.assign_int_lit(t[1], IntLitMeaning::Eq(1));
+		assert!(slv.propagator_enqueued(0));
+	}
+
+	/// A sum of maxima too large for the [`IntVal`] range saturates the
+	/// entailment slack, and lowering the maxima of some terms afterwards must
+	/// not make it look entailed while the others can still violate the
+	/// constraint.
+	#[test]
+	#[traced_test]
+	fn slack_entailment_stays_saturated() {
+		let half = IntVal::MAX / 2;
+		let mut slv = Solver::default();
+		let t: Vec<_> = (0..5)
+			.map(|_| slv.new_int_decision(0..=half).view())
+			.collect();
+		IntLinearLessEqSlack::<_, _, true>::post(
+			&mut slv,
+			t.clone(),
+			half,
+			LinearExplanation::Tight,
+		);
+		let _ = slv.propagate_next().unwrap();
+		for &v in &t[..4] {
+			slv.assign_int_lit(v, IntLitMeaning::Less(2));
+		}
+		// Fixing the last term at its maximum leaves no slack, so the other
+		// four have to be pruned to zero.
+		slv.assign_int_lit(t[4], IntLitMeaning::GreaterEq(half));
+		assert!(slv.propagator_enqueued(0));
 	}
 
 	/// A change that leaves enough slack for every term must not schedule the
