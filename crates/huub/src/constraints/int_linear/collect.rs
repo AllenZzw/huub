@@ -129,33 +129,38 @@ pub(crate) fn equal_all(
 /// `entries` are the gatherable terms of a constraint with `n_terms` terms in
 /// all. A group that holds every term of the constraint is not gathered, since
 /// the residual would only rename the sum. A group whose least or greatest sum
-/// does not fit an `IntVal` is not gathered either.
+/// does not fit an `IntVal`, or whose bounds or coefficient-scaled bounds
+/// would overflow when the definition is negated, is not gathered either.
 fn equal_all_coefficients(entries: &[Entry], n_terms: usize, min: usize) -> Vec<IntVal> {
 	let min = min.max(2);
-	let mut by_coefficient: BTreeMap<IntVal, (usize, Option<IntVal>, Option<IntVal>)> =
+	let mut by_coefficient: BTreeMap<IntVal, (usize, Option<IntVal>, Option<IntVal>, bool)> =
 		BTreeMap::new();
 	for &(coefficient, term_min, term_max) in entries {
-		let (count, group_min, group_max) =
-			by_coefficient
-				.entry(coefficient)
-				.or_insert((0, Some(0), Some(0)));
+		let (count, group_min, group_max, has_min_term) = by_coefficient
+			.entry(coefficient)
+			.or_insert((0, Some(0), Some(0), false));
 		*count += 1;
+		*has_min_term |= term_min == IntVal::MIN;
 		*group_min = group_min.and_then(|m| m.checked_add(term_min));
 		*group_max = group_max.and_then(|m| m.checked_add(term_max));
 	}
 	by_coefficient
 		.into_iter()
-		.filter(|&(coefficient, (count, group_min, group_max))| {
-			count >= min
-				&& count < n_terms
-				&& match (group_min, group_max) {
-					(Some(min), Some(max)) => {
-						coefficient.checked_mul(min).is_some()
-							&& coefficient.checked_mul(max).is_some()
+		.filter(
+			|&(coefficient, (count, group_min, group_max, has_min_term))| {
+				count >= min
+					&& count < n_terms
+					&& !has_min_term
+					&& match (group_min, group_max) {
+						(Some(min), Some(max)) => {
+							min != IntVal::MIN
+								&& coefficient.checked_mul(min).is_some()
+								&& coefficient.checked_mul(max).is_some()
+						}
+						_ => false,
 					}
-					_ => false,
-				}
-		})
+			},
+		)
 		.map(|(coefficient, _)| coefficient)
 		.collect()
 }
@@ -331,6 +336,20 @@ mod tests {
 			equal_all_coefficients(&scaled_high, 3, 2),
 			Vec::<IntVal>::new()
 		);
+		let scaled_negative = [(-2, IntVal::MIN / 2 - 1, 1), (-2, 0, 1), (1, 0, 1)];
+		assert_eq!(
+			equal_all_coefficients(&scaled_negative, 3, 2),
+			Vec::<IntVal>::new()
+		);
+		// Gathering negates the group terms and the sum when it lowers the
+		// definition, so neither may reach IntVal::MIN.
+		let min_term = [(2, IntVal::MIN, 0), (2, 0, 1), (1, 0, 1)];
+		assert_eq!(
+			equal_all_coefficients(&min_term, 3, 2),
+			Vec::<IntVal>::new()
+		);
+		let min_sum = [(2, IntVal::MIN / 2, 0), (2, IntVal::MIN / 2, 0), (1, 0, 1)];
+		assert_eq!(equal_all_coefficients(&min_sum, 3, 2), Vec::<IntVal>::new());
 		assert_eq!(equal_all_coefficients(&[], 2, 2), Vec::<IntVal>::new());
 	}
 
