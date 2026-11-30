@@ -10,12 +10,15 @@
 //!    divisor taken out.
 //! 2. `collect` gathers the terms that share a coefficient into sum decisions,
 //!    each defined by its own equality.
-//! 3. `shape` reads the shape of the residual row and dispatches it: the two
+//! 3. `split` cuts a long residual row into a chain of exact partial sums. It
+//!    runs after gathering and before the shape dispatch, so every piece is
+//!    then encoded or propagated like any other row.
+//! 4. `shape` reads the shape of each residual row and dispatches it: the two
 //!    special equalities in `unique` (the two-term row with one solution per
 //!    value) and `injective` (the three-term row that packs two decisions into
 //!    one), the all-Boolean shapes that `encode` states as clauses, the count
 //!    of literals into a decision, and everything else.
-//! 4. The propagators the rest lowers to each live in a private submodule and
+//! 5. The propagators the rest lowers to each live in a private submodule and
 //!    are re-exported here: [`IntLinearLessEqBounds`] (bounds consistency for
 //!    `≤`), [`IntLinearLessEqSlack`] (the same inference, scheduled by the
 //!    slack of the constraint), [`IntLinearNotEqValue`] (value consistency for
@@ -35,6 +38,7 @@ mod le_slack;
 mod ne_value;
 mod pb;
 mod shape;
+mod split;
 mod unique;
 
 use std::num::NonZero;
@@ -587,7 +591,7 @@ where
 			// Lower the constraint as it is, without collecting terms into
 			// sums.
 			census::with_origin("model", || {
-				lower_normalized(slv, terms, self.comparator, rhs, r, full_reif, propagation)
+				lower_residual(slv, terms, self.comparator, rhs, r, full_reif, propagation)
 			})
 		} else {
 			// Collect the terms that share a coefficient into sum decisions.
@@ -618,7 +622,7 @@ where
 				"residual"
 			};
 			census::with_origin(origin, || {
-				lower_normalized(
+				lower_residual(
 					slv,
 					collected.terms,
 					self.comparator,
@@ -630,6 +634,55 @@ where
 			})
 		}
 	}
+}
+
+/// Lower a residual row after like-term gathering, first rewriting it as a
+/// chain of shorter rows when the split threshold is set and the row
+/// qualifies.
+///
+/// The rewrite runs before shape classification, so every row it creates is
+/// encoded or propagated like any other row. It is not applied to the
+/// definitional rows that gathering creates, nor to the rows the rewrite
+/// creates itself.
+fn lower_residual(
+	slv: &mut LoweringContext<'_>,
+	terms: Vec<solver::View<IntVal>>,
+	comparator: LinComparator,
+	rhs: DoubleIntVal,
+	r: Option<solver::View<bool>>,
+	full_reif: bool,
+	propagation: LinearPropagation,
+) -> Result<(), LoweringError> {
+	if let Some(limit) = slv.split_long_linear()
+		&& let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit)
+	{
+		census::with_origin("split-definition", || {
+			for definition in &chain.definitions {
+				lower_normalized(
+					slv,
+					definition.terms(),
+					LinComparator::Equal,
+					0,
+					None,
+					false,
+					propagation,
+				)?;
+			}
+			Ok::<_, LoweringError>(())
+		})?;
+		return census::with_origin("split-residual", || {
+			lower_normalized(
+				slv,
+				chain.terms,
+				comparator,
+				chain.rhs,
+				r,
+				full_reif,
+				propagation,
+			)
+		});
+	}
+	lower_normalized(slv, terms, comparator, rhs, r, full_reif, propagation)
 }
 
 impl<E, OF> Propagator<E> for IntLinear<OF>
@@ -873,8 +926,9 @@ mod tests {
 			DoubleIntVal, LinComparator, LinearExplanation, LinearScheduling, NormalizedRhs,
 			PseudoBooleanEngine, PseudoBooleanPropagator, gcd, normalize_rhs,
 		},
+		lower::EncodeLevel,
 		model::{Model, view::View},
-		solver::{self, Solver},
+		solver::{self, Solver, Status},
 	};
 
 	#[test]
@@ -1534,5 +1588,229 @@ mod tests {
 		true, 2, 2, 1
 		true, 2, 2, 2"#]],
 		);
+	}
+
+	/// Enumerate the solutions of nine Boolean terms under one comparator and
+	/// one reification, with the split limit as given.
+	fn split_solutions(
+		comparator: LinComparator,
+		reif: u8,
+		split: Option<usize>,
+	) -> Vec<Vec<solver::Value>> {
+		split_solutions_with(&[1; 9], comparator, reif, split)
+	}
+
+	/// Enumerate the solutions of Boolean terms with the given coefficients
+	/// under one comparator and one reification, with the split limit as given.
+	fn split_solutions_with(
+		coefficients: &[IntVal],
+		comparator: LinComparator,
+		reif: u8,
+		split: Option<usize>,
+	) -> Vec<Vec<solver::Value>> {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(coefficients.len());
+		let mut sum = lits[0] * coefficients[0] + lits[1] * coefficients[1];
+		for (&lit, &coefficient) in lits[2..].iter().zip(&coefficients[2..]) {
+			sum += lit * coefficient;
+		}
+		let r = (reif > 0).then(|| prb.new_bool_decision());
+		let lin = prb.linear(sum);
+		let lin = match comparator {
+			LinComparator::Equal => lin.eq(4),
+			LinComparator::LessEq => lin.le(4),
+			LinComparator::NotEqual => lin.ne(4),
+		};
+		match (reif, r) {
+			(0, _) => lin.post().unwrap(),
+			(1, Some(r)) => lin.implied_by(r).post().unwrap(),
+			(2, Some(r)) => lin.reified_by(r).post().unwrap(),
+			_ => unreachable!(),
+		}
+
+		let (mut slv, map): (Solver, _) = prb
+			.lower()
+			.maybe_split_long_linear(split)
+			.to_solver()
+			.unwrap();
+		let mut vars: Vec<solver::AnyView> = lits
+			.iter()
+			.map(|&lit| map.get_any(&mut slv, lit.into()))
+			.collect();
+		if let Some(r) = r {
+			vars.push(map.get_any(&mut slv, r.into()));
+		}
+		let mut solns = Vec::new();
+		let status = slv
+			.solve()
+			.all_solutions(vars.clone())
+			.collect_solutions_in(vars, &mut solns)
+			.satisfy();
+		assert_eq!(status, Status::Complete);
+		solns.sort();
+		solns
+	}
+
+	/// The builder default leaves the rewrite off.
+	#[test]
+	fn test_split_long_linear_defaults_off() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb.lower().to_solver().unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 0);
+	}
+
+	/// A disequality is not split.
+	#[test]
+	fn test_split_long_linear_leaves_disequality_alone() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).ne(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.maybe_split_long_linear(Some(8))
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 0);
+	}
+
+	/// The rewrite runs before shape classification, so a long row that the
+	/// clause encoder would otherwise take is split first.
+	#[test]
+	fn test_split_long_linear_precedes_encoding() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(8).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Clause)
+			.maybe_split_long_linear(Some(8))
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 1);
+	}
+
+	/// A row of at most the limit is untouched, and a longer row gains
+	/// `ceil(n / limit) - 1` partial sums.
+	#[test]
+	fn test_split_long_linear_partial_sum_count() {
+		let auxiliary_count = |terms: usize, split: Option<usize>| {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(terms);
+			let mut sum = lits[0] * 1 + lits[1] * 1;
+			for &lit in &lits[2..] {
+				sum += lit;
+			}
+			prb.linear(sum).le(4).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.maybe_split_long_linear(split)
+				.to_solver()
+				.unwrap();
+			slv.init_statistics().int_decisions
+		};
+
+		assert_eq!(auxiliary_count(8, Some(8)), 0);
+		assert_eq!(auxiliary_count(9, Some(8)), 1);
+		assert_eq!(auxiliary_count(20, Some(8)), 2);
+		assert_eq!(auxiliary_count(9, None), 0);
+	}
+
+	/// The split rewrite preserves the solution set of `<=`, `=`, half-reified,
+	/// and fully reified rows.
+	#[test]
+	fn test_split_long_linear_preserves_solutions() {
+		for comparator in [LinComparator::LessEq, LinComparator::Equal] {
+			for reif in 0..=2 {
+				assert_eq!(
+					split_solutions(comparator, reif, None),
+					split_solutions(comparator, reif, Some(8)),
+					"{comparator:?}, reification {reif}"
+				);
+			}
+		}
+	}
+
+	/// The same equivalence with mixed-sign weights, where a group's bounds are
+	/// no longer its term count.
+	#[test]
+	fn test_split_long_linear_preserves_weighted_solutions() {
+		let coefficients = [2, -3, 5, -7, 11, -13, 17, -19, 23];
+		for comparator in [LinComparator::LessEq, LinComparator::Equal] {
+			assert_eq!(
+				split_solutions_with(&coefficients, comparator, 0, None),
+				split_solutions_with(&coefficients, comparator, 0, Some(8)),
+				"{comparator:?}"
+			);
+		}
+	}
+
+	/// The split is applied to the residual after gathering, and the count
+	/// definitions that gathering creates are not split again.
+	#[test]
+	fn test_split_long_linear_runs_after_collect() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(29);
+		let coefficients = [
+			2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 5, 7, 11, 13, 17, 19, 23,
+			29, 31,
+		];
+		let mut sum = lits[0] * coefficients[0] + lits[1] * coefficients[1];
+		for (&lit, &coefficient) in lits[2..].iter().zip(&coefficients[2..]) {
+			sum += lit * coefficient;
+		}
+		prb.linear(sum).le(100).post().unwrap();
+
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode_count(false)
+			.collect_terms(crate::lower::CollectTerms::EqualBool)
+			.collect_min(4)
+			.maybe_split_long_linear(Some(8))
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 3);
+	}
+
+	/// A row whose partial sums would leave [`IntVal`] is left as it is.
+	#[test]
+	fn test_split_long_linear_skips_overflow() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let coefficients = [
+			IntVal::MAX,
+			IntVal::MAX - 1,
+			IntVal::MAX - 2,
+			IntVal::MAX - 3,
+			IntVal::MAX - 4,
+			IntVal::MAX - 5,
+			IntVal::MAX - 6,
+			IntVal::MAX - 7,
+			IntVal::MAX - 8,
+		];
+		let mut sum = lits[0] * coefficients[0] + lits[1] * coefficients[1];
+		for (&lit, &coefficient) in lits[2..].iter().zip(&coefficients[2..]) {
+			sum += lit * coefficient;
+		}
+		prb.linear(sum).le(IntVal::MAX).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.maybe_split_long_linear(Some(8))
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 0);
 	}
 }

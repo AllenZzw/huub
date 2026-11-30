@@ -444,8 +444,10 @@ pub(crate) fn with_origin<T>(origin: &'static str, f: impl FnOnce() -> T) -> T {
 thread_local! {
 	/// The origin of the rows recorded by the current lowering: `model` for a
 	/// constraint as the model states it, `definition` for the sum a like-term
-	/// group is gathered into, and `residual` for a model constraint with such
-	/// sums in place of its groups.
+	/// group is gathered into, `residual` for a model constraint with such
+	/// sums in place of its groups, `split-definition` for a partial sum the
+	/// long-row rewrite creates, and `split-residual` for the final row of that
+	/// rewrite.
 	///
 	/// Instrumentation; delete with this module.
 	static ORIGIN: Cell<&'static str> = const { Cell::new("model") };

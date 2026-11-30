@@ -242,6 +242,11 @@ pub struct Cli<'a> {
 	/// gathers into a sum decision.
 	#[arg(long, value_name = "terms", default_value_t = DEFAULT_COLLECT_MIN, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_min: usize,
+	/// Rewrite a residual linear row with more than this many original terms as
+	/// a chain of exact partial sums, each over at most this many terms. The
+	/// experiment compares 8, 16, and 32; the rewrite is off by default.
+	#[arg(long, value_name = "terms", help_heading = CLI_SECTION_INIT)]
+	pub(crate) split_long_linear: Option<usize>,
 	/// How a three-term linear equality that packs two decisions into one,
 	/// `xy = d·x + y` with `y` spanning fewer than `d` values, is handled: by
 	/// the two general bounds propagators, by one constant-time bounds
@@ -595,6 +600,7 @@ impl<'a> Cli<'a> {
 			count_budget: self.count_budget,
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
+			split_long_linear: self.split_long_linear,
 			injective: self.injective,
 			linear_scheduling: self.linear_scheduling,
 			linear_explanation: self.linear_explanation,
@@ -664,6 +670,7 @@ impl Debug for Cli<'_> {
 			.field("count_budget", &self.count_budget)
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)
+			.field("split_long_linear", &self.split_long_linear)
 			.field("injective", &self.injective)
 			.field("linear_scheduling", &self.linear_scheduling)
 			.field("linear_explanation", &self.linear_explanation)
@@ -859,6 +866,16 @@ mod tests {
 		])
 		.unwrap_err();
 		assert!(err.to_string().contains("invalid value 'bogus'"));
+	}
+
+	#[test]
+	fn split_long_linear_arg() {
+		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
+		assert_eq!(cli.split_long_linear, None);
+
+		let cli = Cli::try_parse_from(["huub", "--split-long-linear", "16", "instance.fzn.json"])
+			.unwrap();
+		assert_eq!(cli.split_long_linear, Some(16));
 	}
 
 	#[test]

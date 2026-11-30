@@ -346,6 +346,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// Whether to enable asking reason eagerly in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_REASON_EAGER)]
 	reason_eager: bool,
+	/// The greatest number of original terms in one group when a long residual
+	/// linear row is rewritten as a chain of partial sums, or [`None`] to leave
+	/// every row as it is.
+	split_long_linear: Option<usize>,
 	/// Whether to enable the bounded variable elimination in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_VARIABLE_ELIMINATION)]
 	variable_elimination: bool,
@@ -554,6 +558,9 @@ pub(crate) struct LoweringOptions {
 	/// The propagator that the plain Boolean linear rows which are not stated
 	/// as clauses are given.
 	pub(crate) pb_propagator: PseudoBooleanPropagator,
+	/// The greatest number of original terms in one group when a long residual
+	/// linear row is rewritten as a chain of partial sums.
+	pub(crate) split_long_linear: Option<usize>,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -985,6 +992,12 @@ impl Lowerer {
 	/// The default value when [`restart`](Lowerer::restart) is not explicitly
 	/// set.
 	pub const DEFAULT_RESTART: bool = false;
+	/// The default value when
+	/// [`split_long_linear`](Lowerer::split_long_linear) is not explicitly set.
+	///
+	/// Splitting a row is an opt-in rewrite, evaluated against the propagation
+	/// of the row as it is.
+	pub const DEFAULT_SPLIT_LONG_LINEAR: Option<usize> = None;
 	/// The default value when [`subsumption`](Lowerer::subsumption) is not
 	/// explicitly set.
 	pub const DEFAULT_SUBSUMPTION: bool = false;
@@ -1093,8 +1106,9 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			reduce_interval: complete.reduce_interval,
 			reduce_type: complete.reduce_type,
 			restart: complete.restart,
-			subsumption: complete.subsumption,
 			reason_eager: complete.reason_eager,
+			split_long_linear: complete.split_long_linear,
+			subsumption: complete.subsumption,
 			variable_elimination: complete.variable_elimination,
 			vivification: complete.vivification,
 			// Use the parsed optimization goal to bias polarity, unless an
@@ -1176,6 +1190,7 @@ impl LowererComplete<&mut Model> {
 			restart,
 			subsumption,
 			reason_eager,
+			split_long_linear,
 			variable_elimination,
 			vivification,
 			objective,
@@ -1270,6 +1285,7 @@ impl LowererComplete<&mut Model> {
 				linear_scheduling,
 				pb_hybrid,
 				pb_propagator,
+				split_long_linear,
 			},
 		);
 		let lowered = model
@@ -1364,6 +1380,12 @@ impl<'a> LoweringContext<'a> {
 	/// coefficient are gathered into a sum decision before it is lowered.
 	pub(crate) fn collect_terms(&self) -> CollectTerms {
 		self.options.collect_terms
+	}
+
+	/// The greatest number of original terms in one group when a long residual
+	/// linear row is rewritten as a chain of partial sums, if enabled.
+	pub(crate) fn split_long_linear(&self) -> Option<usize> {
+		self.options.split_long_linear
 	}
 
 	/// The encoding that the at-most-one family is stated with.

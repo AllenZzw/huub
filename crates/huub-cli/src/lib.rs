@@ -176,6 +176,7 @@ impl<'a> Cli<'a> {
 			.count_budget(self.count_budget)
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
+			.maybe_split_long_linear(self.split_long_linear)
 			.injective(self.injective.into())
 			.linear_scheduling(self.linear_scheduling.into())
 			.linear_explanation(self.linear_explanation.into())
@@ -676,6 +677,7 @@ mod tests {
 			Lowerer::DEFAULT_COLLECT_TERMS
 		);
 		assert_eq!(cli.collect_min, Lowerer::DEFAULT_COLLECT_MIN);
+		assert_eq!(cli.split_long_linear, Lowerer::DEFAULT_SPLIT_LONG_LINEAR);
 		assert_eq!(
 			InjectivePropagation::from(cli.injective),
 			Lowerer::DEFAULT_INJECTIVE
