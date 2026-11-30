@@ -1758,6 +1758,40 @@ mod tests {
 		}
 	}
 
+	/// The same equivalence when the terms are ordinary integer decisions with
+	/// small, mixed-sign domains rather than Boolean literals.
+	#[test]
+	fn test_split_long_linear_preserves_integer_solutions() {
+		fn solutions(split: Option<usize>) -> Vec<Vec<solver::Value>> {
+			let mut prb = Model::default();
+			let x = prb.new_int_decision(0..=2);
+			let y = prb.new_int_decision(5..=6);
+			let z = prb.new_int_decision(-1..=0);
+			let w = prb.new_int_decision(0..=1);
+			prb.linear(x * 2 - y * 3 + z + w).le(4).post().unwrap();
+			let (mut slv, map): (Solver, _) = prb
+				.lower()
+				.maybe_split_long_linear(split)
+				.to_solver()
+				.unwrap();
+			let vars: Vec<solver::AnyView> = [x, y, z, w]
+				.iter()
+				.map(|&v| map.get_any(&mut slv, v.into()))
+				.collect();
+			let mut solns = Vec::new();
+			let status = slv
+				.solve()
+				.all_solutions(vars.clone())
+				.collect_solutions_in(vars, &mut solns)
+				.satisfy();
+			assert_eq!(status, Status::Complete);
+			solns.sort();
+			solns
+		}
+
+		assert_eq!(solutions(None), solutions(Some(2)));
+	}
+
 	/// The split is applied to the residual after gathering, and the count
 	/// definitions that gathering creates are not split again.
 	#[test]
@@ -1783,6 +1817,47 @@ mod tests {
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 3);
+	}
+
+	/// Count the integer decisions after lowering the row `x + y + z <= 0`,
+	/// where `x` and `y` have the given domains and `z` is Boolean.
+	fn split_int_decisions(
+		x_domain: impl Into<IntSet>,
+		y_domain: impl Into<IntSet>,
+		split: Option<usize>,
+	) -> usize {
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(x_domain);
+		let y = prb.new_int_decision(y_domain);
+		let z = prb.new_bool_decision();
+		prb.linear(x + y + z).le(0).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.maybe_split_long_linear(split)
+			.to_solver()
+			.unwrap();
+		slv.init_statistics().int_decisions
+	}
+
+	/// A term whose minimum is [`IntVal::MIN`] would overflow when lowering
+	/// negates it, so the row stays unsplit and keeps its two original integer
+	/// decisions.
+	#[test]
+	fn test_split_long_linear_skips_min_term_bound() {
+		assert_eq!(
+			split_int_decisions(IntVal::MIN..=0, 0..=1, Some(1)),
+			split_int_decisions(IntVal::MIN..=0, 0..=1, None),
+		);
+	}
+
+	/// The same guard applies to a partial sum that reaches [`IntVal::MIN`]
+	/// even though none of its individual terms does.
+	#[test]
+	fn test_split_long_linear_skips_min_partial_sum() {
+		assert_eq!(
+			split_int_decisions(IntVal::MIN / 2..=0, IntVal::MIN / 2..=0, Some(1)),
+			split_int_decisions(IntVal::MIN / 2..=0, IntVal::MIN / 2..=0, None),
+		);
 	}
 
 	/// A row whose partial sums would leave [`IntVal`] is left as it is.

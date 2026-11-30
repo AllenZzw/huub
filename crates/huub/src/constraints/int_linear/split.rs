@@ -18,8 +18,10 @@
 //! other row. The rewrite is not applied to the definitions that gathering
 //! creates, nor to the rows it creates itself.
 //!
-//! [`Split::new`] refuses a row whose partial sums would leave [`IntVal`], and
-//! a row with a comparator this rewrite does not state, which is `!=`.
+//! [`Split::new`] refuses a row whose partial sums would leave [`IntVal`], a
+//! row with a comparator this rewrite does not state, which is `!=`, and a row
+//! with a term or auxiliary boundary at [`IntVal::MIN`], because lowering
+//! negates terms with unchecked view arithmetic.
 
 use crate::{
 	IntVal,
@@ -91,10 +93,21 @@ impl Split {
 			let mut group_max: IntVal = 0;
 			for term in group {
 				let (min, max) = term.bounds(slv);
+				// Lowering negates terms when it states an equality or the
+				// other direction of an inequality, and the view arithmetic is
+				// not checked. `-IntVal::MIN` would therefore overflow. A term
+				// with this minimum stays unsplit, as does an auxiliary whose
+				// cumulative minimum reaches it.
+				if min == IntVal::MIN {
+					return None;
+				}
 				group_min = group_min.checked_add(min)?;
 				group_max = group_max.checked_add(max)?;
 			}
 			sum_min = sum_min.checked_add(group_min)?;
+			if sum_min == IntVal::MIN {
+				return None;
+			}
 			sum_max = sum_max.checked_add(group_max)?;
 			groups.push((group.to_vec(), sum_min, sum_max));
 		}
