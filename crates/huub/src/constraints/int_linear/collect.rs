@@ -145,8 +145,16 @@ fn equal_all_coefficients(entries: &[Entry], n_terms: usize, min: usize) -> Vec<
 	}
 	by_coefficient
 		.into_iter()
-		.filter(|&(_, (count, group_min, group_max))| {
-			count >= min && count < n_terms && group_min.is_some() && group_max.is_some()
+		.filter(|&(coefficient, (count, group_min, group_max))| {
+			count >= min
+				&& count < n_terms
+				&& match (group_min, group_max) {
+					(Some(min), Some(max)) => {
+						coefficient.checked_mul(min).is_some()
+							&& coefficient.checked_mul(max).is_some()
+					}
+					_ => false,
+				}
 		})
 		.map(|(coefficient, _)| coefficient)
 		.collect()
@@ -241,7 +249,13 @@ fn equal_coefficients(scales: &[IntVal], ints: usize, min: usize) -> Vec<IntVal>
 	}
 	by_coefficient
 		.into_iter()
-		.filter(|&(_, count)| count >= min)
+		.filter(|&(coefficient, count)| {
+			count >= min
+				&& IntVal::try_from(count)
+					.ok()
+					.and_then(|count| coefficient.checked_mul(count))
+					.is_some()
+		})
 		.map(|(coefficient, _)| coefficient)
 		.collect()
 }
@@ -305,6 +319,18 @@ mod tests {
 			(1, 0, 1),
 		];
 		assert_eq!(equal_all_coefficients(&wide, 4, 2), Vec::<IntVal>::new());
+		// The group sum fits an IntVal but its scaled residual term does not:
+		// 2 * (MIN / 2 - 1) and 2 * (MAX / 2 + 1) both overflow.
+		let scaled_low = [(2, IntVal::MIN / 2 - 1, 1), (2, 0, 1), (1, 0, 1)];
+		assert_eq!(
+			equal_all_coefficients(&scaled_low, 3, 2),
+			Vec::<IntVal>::new()
+		);
+		let scaled_high = [(2, 0, IntVal::MAX / 2 + 1), (2, 0, 1), (1, 0, 1)];
+		assert_eq!(
+			equal_all_coefficients(&scaled_high, 3, 2),
+			Vec::<IntVal>::new()
+		);
 		assert_eq!(equal_all_coefficients(&[], 2, 2), Vec::<IntVal>::new());
 	}
 
@@ -326,6 +352,11 @@ mod tests {
 	fn test_equal_coefficients_finds_every_group_that_reaches_the_minimum() {
 		assert_eq!(equal_coefficients(&[2, 2, 2, 3, 3, 3, 5], 0, 3), vec![2, 3]);
 		assert_eq!(equal_coefficients(&[2, 2, 2, 3, 3, 5], 0, 3), vec![2]);
+		// The count fits an IntVal but its scaled residual term does not.
+		assert_eq!(
+			equal_coefficients(&[IntVal::MAX, IntVal::MAX, 1], 1, 2),
+			Vec::<IntVal>::new()
+		);
 		assert_eq!(
 			equal_coefficients(&[2, 2, 3, 3, 5], 0, 3),
 			Vec::<i64>::new()
