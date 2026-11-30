@@ -1768,12 +1768,16 @@ mod tests {
 			let y = prb.new_int_decision(5..=6);
 			let z = prb.new_int_decision(-1..=0);
 			let w = prb.new_int_decision(0..=1);
-			prb.linear(x * 2 - y * 3 + z + w).le(4).post().unwrap();
+			prb.linear(x * 2 - y * 3 + z + w).le(-11).post().unwrap();
 			let (mut slv, map): (Solver, _) = prb
 				.lower()
 				.maybe_split_long_linear(split)
 				.to_solver()
 				.unwrap();
+			assert_eq!(
+				slv.init_statistics().int_decisions,
+				if split.is_some() { 2 } else { 1 }
+			);
 			let vars: Vec<solver::AnyView> = [x, y, z, w]
 				.iter()
 				.map(|&v| map.get_any(&mut slv, v.into()))
@@ -1840,8 +1844,8 @@ mod tests {
 	}
 
 	/// A term whose minimum is [`IntVal::MIN`] would overflow when lowering
-	/// negates it, so the row stays unsplit and keeps its two original integer
-	/// decisions.
+	/// negates it, so the row stays unsplit and keeps its original integer
+	/// decision.
 	#[test]
 	fn test_split_long_linear_skips_min_term_bound() {
 		assert_eq!(
