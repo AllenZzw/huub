@@ -19,12 +19,13 @@ use itertools::Itertools;
 use crate::{
 	IntVal,
 	constraints::int_linear::{
-		DoubleIntVal, LinComparator, LinearExplanation, LinearPropagation, PseudoBooleanEngine,
-		PseudoBooleanPropagator, census,
+		DoubleIntVal, LinComparator, LinearExplanation, LinearPropagation, LoweringMode,
+		PseudoBooleanEngine, PseudoBooleanPropagator, census,
 		encode::{Reified, encode_bool_count, encode_bool_shape},
 		injective::{InjectiveRoles, injective_ternary, lower_injective},
 		le_bounds::post_less_eq,
 		ne_value::{IntLinearNotEqImpValue, IntLinearNotEqValue},
+		split,
 		unique::{UniqueSolution, encode_unique, unique_two_term_solution},
 	},
 	lower::{LoweringContext, LoweringError},
@@ -343,6 +344,12 @@ fn classify(
 /// read off the coefficients. `r` and `full_reif` are the reification literal
 /// and whether it asks for the converse direction as well.
 ///
+/// When [`LoweringMode::split_fallback`] is set, a row that neither its
+/// shape's encoder nor the pseudo-Boolean engine took is split before its
+/// propagators are posted. The resulting definitions and final row are
+/// lowered with splitting disabled, so the rewrite cannot run twice on the
+/// same row.
+///
 /// [`IntLinear::normalize`]: IntLinear
 pub(crate) fn lower_normalized(
 	slv: &mut LoweringContext<'_>,
@@ -351,7 +358,7 @@ pub(crate) fn lower_normalized(
 	rhs: DoubleIntVal,
 	r: Option<solver::View<bool>>,
 	full_reif: bool,
-	propagation: LinearPropagation,
+	mode: LoweringMode,
 ) -> Result<(), LoweringError> {
 	let shape = classify(slv, &terms, comparator, rhs);
 	let injective = match &shape {
@@ -382,7 +389,7 @@ pub(crate) fn lower_normalized(
 					comparator,
 					rhs,
 					r.is_some(),
-					propagation.explanation,
+					mode.propagation.explanation,
 				)
 		}
 		LinearShape::BoolCount { lits, term, rhs } => {
@@ -397,7 +404,41 @@ pub(crate) fn lower_normalized(
 	if taken {
 		return Ok(());
 	}
-	post_propagators(slv, terms, comparator, rhs, r, full_reif, propagation);
+	if mode.split_fallback
+		&& let Some(limit) = slv.split_long_linear()
+		&& let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit)
+	{
+		let nested = LoweringMode {
+			propagation: mode.propagation,
+			split_fallback: false,
+		};
+		census::with_origin("split-fallback-definition", || {
+			for definition in &chain.definitions {
+				lower_normalized(
+					slv,
+					definition.terms(),
+					LinComparator::Equal,
+					0,
+					None,
+					false,
+					nested,
+				)?;
+			}
+			Ok::<_, LoweringError>(())
+		})?;
+		return census::with_origin("split-fallback-residual", || {
+			lower_normalized(
+				slv,
+				chain.terms,
+				comparator,
+				chain.rhs,
+				r,
+				full_reif,
+				nested,
+			)
+		});
+	}
+	post_propagators(slv, terms, comparator, rhs, r, full_reif, mode.propagation);
 	Ok(())
 }
 

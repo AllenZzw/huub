@@ -247,6 +247,10 @@ pub struct Cli<'a> {
 	/// experiment compares 8, 16, and 32; the rewrite is off by default.
 	#[arg(long, value_name = "terms", help_heading = CLI_SECTION_INIT)]
 	pub(crate) split_long_linear: Option<usize>,
+	/// Split only a long residual row that no encoder or pseudo-Boolean engine
+	/// took, rather than every qualifying residual row.
+	#[arg(long, help_heading = CLI_SECTION_INIT)]
+	pub(crate) split_fallback_only: bool,
 	/// How a three-term linear equality that packs two decisions into one,
 	/// `xy = d·x + y` with `y` spanning fewer than `d` values, is handled: by
 	/// the two general bounds propagators, by one constant-time bounds
@@ -601,6 +605,7 @@ impl<'a> Cli<'a> {
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
 			split_long_linear: self.split_long_linear,
+			split_fallback_only: self.split_fallback_only,
 			injective: self.injective,
 			linear_scheduling: self.linear_scheduling,
 			linear_explanation: self.linear_explanation,
@@ -671,6 +676,7 @@ impl Debug for Cli<'_> {
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)
 			.field("split_long_linear", &self.split_long_linear)
+			.field("split_fallback_only", &self.split_fallback_only)
 			.field("injective", &self.injective)
 			.field("linear_scheduling", &self.linear_scheduling)
 			.field("linear_explanation", &self.linear_explanation)
@@ -872,10 +878,18 @@ mod tests {
 	fn split_long_linear_arg() {
 		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
 		assert_eq!(cli.split_long_linear, None);
+		assert!(!cli.split_fallback_only);
 
-		let cli = Cli::try_parse_from(["huub", "--split-long-linear", "16", "instance.fzn.json"])
-			.unwrap();
+		let cli = Cli::try_parse_from([
+			"huub",
+			"--split-long-linear",
+			"16",
+			"--split-fallback-only",
+			"instance.fzn.json",
+		])
+		.unwrap();
 		assert_eq!(cli.split_long_linear, Some(16));
+		assert!(cli.split_fallback_only);
 	}
 
 	#[test]

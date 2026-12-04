@@ -13,10 +13,12 @@
 //! solution set. It does not preserve propagation strength in general; that is
 //! the trade-off the experiment measures.
 //!
-//! The caller applies the rewrite after gathering like terms and before the
-//! shape dispatch, so the definitions and the final row are lowered like any
-//! other row. The rewrite is not applied to the definitions that gathering
-//! creates, nor to the rows it creates itself.
+//! The caller applies the rewrite after gathering like terms. By default it
+//! runs before the shape dispatch; in the fallback-only mode it runs only
+//! after the row's encoder and the pseudo-Boolean engine have declined it.
+//! Either way the definitions and the final row are lowered like any other
+//! row. The rewrite is not applied to the definitions that gathering creates,
+//! nor to the rows it creates itself.
 //!
 //! [`Split::new`] refuses a row whose partial sums would leave [`IntVal`], a
 //! row with a comparator this rewrite does not state, which is `!=`, and a row

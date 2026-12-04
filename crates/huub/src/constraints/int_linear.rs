@@ -11,8 +11,10 @@
 //! 2. `collect` gathers the terms that share a coefficient into sum decisions,
 //!    each defined by its own equality.
 //! 3. `split` cuts a long residual row into a chain of exact partial sums. It
-//!    runs after gathering and before the shape dispatch, so every piece is
-//!    then encoded or propagated like any other row.
+//!    runs after gathering and before the shape dispatch by default, so every
+//!    piece is then encoded or propagated like any other row. When the
+//!    fallback-only mode is selected, it runs only after the row's encoder and
+//!    the pseudo-Boolean engine have declined it.
 //! 4. `shape` reads the shape of each residual row and dispatches it: the two
 //!    special equalities in `unique` (the two-term row with one solution per
 //!    value) and `injective` (the three-term row that packs two decisions into
@@ -611,7 +613,10 @@ where
 						0,
 						None,
 						false,
-						propagation,
+						LoweringMode {
+							propagation,
+							split_fallback: false,
+						},
 					)?;
 				}
 				Ok::<_, LoweringError>(())
@@ -636,14 +641,17 @@ where
 	}
 }
 
-/// Lower a residual row after like-term gathering, first rewriting it as a
-/// chain of shorter rows when the split threshold is set and the row
-/// qualifies.
+/// Lower a residual row after like-term gathering.
 ///
-/// The rewrite runs before shape classification, so every row it creates is
-/// encoded or propagated like any other row. It is not applied to the
-/// definitional rows that gathering creates, nor to the rows the rewrite
-/// creates itself.
+/// With the default split mode, first rewrite the row as a chain of shorter
+/// rows when the split threshold is set and the row qualifies. The rewrite
+/// runs before shape classification, so every row it creates is encoded or
+/// propagated like any other row. It is not applied to the definitional rows
+/// that gathering creates, nor to the rows the rewrite creates itself.
+///
+/// With [`split_fallback_only`](LoweringContext::split_fallback_only) set,
+/// the row is first offered to its ordinary encoder and to the pseudo-Boolean
+/// engine, and only split when neither takes it.
 fn lower_residual(
 	slv: &mut LoweringContext<'_>,
 	terms: Vec<solver::View<IntVal>>,
@@ -653,6 +661,20 @@ fn lower_residual(
 	full_reif: bool,
 	propagation: LinearPropagation,
 ) -> Result<(), LoweringError> {
+	if slv.split_fallback_only() {
+		return lower_normalized(
+			slv,
+			terms,
+			comparator,
+			rhs,
+			r,
+			full_reif,
+			LoweringMode {
+				propagation,
+				split_fallback: true,
+			},
+		);
+	}
 	if let Some(limit) = slv.split_long_linear()
 		&& let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit)
 	{
@@ -665,7 +687,10 @@ fn lower_residual(
 					0,
 					None,
 					false,
-					propagation,
+					LoweringMode {
+						propagation,
+						split_fallback: false,
+					},
 				)?;
 			}
 			Ok::<_, LoweringError>(())
@@ -678,11 +703,25 @@ fn lower_residual(
 				chain.rhs,
 				r,
 				full_reif,
-				propagation,
+				LoweringMode {
+					propagation,
+					split_fallback: false,
+				},
 			)
 		});
 	}
-	lower_normalized(slv, terms, comparator, rhs, r, full_reif, propagation)
+	lower_normalized(
+		slv,
+		terms,
+		comparator,
+		rhs,
+		r,
+		full_reif,
+		LoweringMode {
+			propagation,
+			split_fallback: false,
+		},
+	)
 }
 
 impl<E, OF> Propagator<E> for IntLinear<OF>
@@ -764,6 +803,17 @@ pub(crate) struct LinearPropagation {
 	pub(crate) scheduling: LinearScheduling,
 	/// How the propagators explain their inferences.
 	pub(crate) explanation: LinearExplanation,
+}
+
+/// How a normalized row is lowered: its propagator settings, and whether the
+/// split rewrite waits until encoding has declined.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoweringMode {
+	/// The scheduling and explanation of the row's propagators.
+	pub(crate) propagation: LinearPropagation,
+	/// Whether splitting is restricted to rows that no encoder or
+	/// pseudo-Boolean engine took.
+	pub(crate) split_fallback: bool,
 }
 
 /// The result of normalizing the terms of an [`IntLinear`] constraint.
@@ -1597,16 +1647,18 @@ mod tests {
 		reif: u8,
 		split: Option<usize>,
 	) -> Vec<Vec<solver::Value>> {
-		split_solutions_with(&[1; 9], comparator, reif, split)
+		split_solutions_with(&[1; 9], comparator, reif, split, false)
 	}
 
 	/// Enumerate the solutions of Boolean terms with the given coefficients
-	/// under one comparator and one reification, with the split limit as given.
+	/// under one comparator and one reification, with the split limit and mode
+	/// as given.
 	fn split_solutions_with(
 		coefficients: &[IntVal],
 		comparator: LinComparator,
 		reif: u8,
 		split: Option<usize>,
+		split_fallback: bool,
 	) -> Vec<Vec<solver::Value>> {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(coefficients.len());
@@ -1631,6 +1683,7 @@ mod tests {
 		let (mut slv, map): (Solver, _) = prb
 			.lower()
 			.maybe_split_long_linear(split)
+			.split_fallback_only(split_fallback)
 			.to_solver()
 			.unwrap();
 		let mut vars: Vec<solver::AnyView> = lits
@@ -1703,6 +1756,125 @@ mod tests {
 		assert_eq!(slv.init_statistics().int_decisions, 1);
 	}
 
+	/// A fallback-only split leaves a row that the encoder takes alone.
+	#[test]
+	fn test_split_fallback_only_leaves_encoded_row_alone() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(8).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Clause)
+			.maybe_split_long_linear(Some(8))
+			.split_fallback_only(true)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 0);
+	}
+
+	/// A fallback-only split applies to a row that the encoder declines.
+	#[test]
+	fn test_split_fallback_only_splits_propagated_row() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::None)
+			.maybe_split_long_linear(Some(8))
+			.split_fallback_only(true)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 1);
+	}
+
+	/// A fallback-only split applies when a per-row limit is what makes the
+	/// encoder decline.
+	#[test]
+	fn test_split_fallback_only_splits_after_row_limit() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::Cardinality)
+			.maybe_encode_max_terms(Some(8))
+			.maybe_split_long_linear(Some(8))
+			.split_fallback_only(true)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 1);
+	}
+
+	/// A fallback-only split leaves a row that the pseudo-Boolean engine takes
+	/// alone.
+	#[test]
+	fn test_split_fallback_only_leaves_pb_engine_row_alone() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(9);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::None)
+			.pb_propagator(PseudoBooleanPropagator::Counting)
+			.maybe_split_long_linear(Some(8))
+			.split_fallback_only(true)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 0);
+	}
+
+	/// A fallback-only split preserves the solution set of `<=`, `=`, half-
+	/// reified, and fully reified rows.
+	#[test]
+	fn test_split_fallback_only_preserves_solutions() {
+		for comparator in [LinComparator::LessEq, LinComparator::Equal] {
+			for reif in 0..=2 {
+				assert_eq!(
+					split_solutions_with(&[1; 9], comparator, reif, None, false),
+					split_solutions_with(&[1; 9], comparator, reif, Some(8), true),
+					"{comparator:?}, reification {reif}"
+				);
+			}
+		}
+	}
+
+	/// A fallback-only split does not run again on the row it creates.
+	#[test]
+	fn test_split_fallback_only_does_not_split_again() {
+		let mut prb = Model::default();
+		let lits = prb.new_bool_decisions(20);
+		let mut sum = lits[0] * 1 + lits[1] * 1;
+		for &lit in &lits[2..] {
+			sum += lit;
+		}
+		prb.linear(sum).le(4).post().unwrap();
+		let (slv, _): (Solver, _) = prb
+			.lower()
+			.encode(EncodeLevel::None)
+			.maybe_split_long_linear(Some(8))
+			.split_fallback_only(true)
+			.to_solver()
+			.unwrap();
+		assert_eq!(slv.init_statistics().int_decisions, 2);
+	}
+
 	/// A row of at most the limit is untouched, and a longer row gains
 	/// `ceil(n / limit) - 1` partial sums.
 	#[test]
@@ -1751,8 +1923,8 @@ mod tests {
 		let coefficients = [2, -3, 5, -7, 11, -13, 17, -19, 23];
 		for comparator in [LinComparator::LessEq, LinComparator::Equal] {
 			assert_eq!(
-				split_solutions_with(&coefficients, comparator, 0, None),
-				split_solutions_with(&coefficients, comparator, 0, Some(8)),
+				split_solutions_with(&coefficients, comparator, 0, None, false),
+				split_solutions_with(&coefficients, comparator, 0, Some(8), false),
 				"{comparator:?}"
 			);
 		}

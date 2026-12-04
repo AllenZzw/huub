@@ -350,6 +350,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// linear row is rewritten as a chain of partial sums, or [`None`] to leave
 	/// every row as it is.
 	split_long_linear: Option<usize>,
+	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
+	/// took, rather than every qualifying residual row.
+	#[builder(default = Lowerer::DEFAULT_SPLIT_FALLBACK_ONLY)]
+	split_fallback_only: bool,
 	/// Whether to enable the bounded variable elimination in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_VARIABLE_ELIMINATION)]
 	variable_elimination: bool,
@@ -561,6 +565,9 @@ pub(crate) struct LoweringOptions {
 	/// The greatest number of original terms in one group when a long residual
 	/// linear row is rewritten as a chain of partial sums.
 	pub(crate) split_long_linear: Option<usize>,
+	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
+	/// took, rather than every qualifying residual row.
+	pub(crate) split_fallback_only: bool,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -993,6 +1000,14 @@ impl Lowerer {
 	/// set.
 	pub const DEFAULT_RESTART: bool = false;
 	/// The default value when
+	/// [`split_fallback_only`](Lowerer::split_fallback_only) is not explicitly
+	/// set.
+	///
+	/// The split rewrite is applied before shape classification by default;
+	/// restricting it to rows that fall back to their propagators is an
+	/// experiment of its own.
+	pub const DEFAULT_SPLIT_FALLBACK_ONLY: bool = false;
+	/// The default value when
 	/// [`split_long_linear`](Lowerer::split_long_linear) is not explicitly set.
 	///
 	/// Splitting a row is an opt-in rewrite, evaluated against the propagation
@@ -1108,6 +1123,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			restart: complete.restart,
 			reason_eager: complete.reason_eager,
 			split_long_linear: complete.split_long_linear,
+			split_fallback_only: complete.split_fallback_only,
 			subsumption: complete.subsumption,
 			variable_elimination: complete.variable_elimination,
 			vivification: complete.vivification,
@@ -1190,6 +1206,7 @@ impl LowererComplete<&mut Model> {
 			restart,
 			subsumption,
 			reason_eager,
+			split_fallback_only,
 			split_long_linear,
 			variable_elimination,
 			vivification,
@@ -1285,6 +1302,7 @@ impl LowererComplete<&mut Model> {
 				linear_scheduling,
 				pb_hybrid,
 				pb_propagator,
+				split_fallback_only,
 				split_long_linear,
 			},
 		);
@@ -1386,6 +1404,12 @@ impl<'a> LoweringContext<'a> {
 	/// linear row is rewritten as a chain of partial sums, if enabled.
 	pub(crate) fn split_long_linear(&self) -> Option<usize> {
 		self.options.split_long_linear
+	}
+
+	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
+	/// took.
+	pub(crate) fn split_fallback_only(&self) -> bool {
+		self.options.split_fallback_only
 	}
 
 	/// The encoding that the at-most-one family is stated with.
