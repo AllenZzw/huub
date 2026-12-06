@@ -25,7 +25,8 @@ use itertools::Itertools;
 use self::{
 	amo::{at_most_one, clauses as amo_clauses, exactly_one},
 	cardinality::{
-		at_most_decision, at_most_k, clauses as at_most_k_clauses, decision_clauses, equal_decision,
+		at_most_decision, at_most_k, clauses as at_most_k_clauses, decision_clauses,
+		equal_decision, equal_decision_totalizer, totalizer_decision_clauses,
 	},
 	pb::{at_most_weighted, clauses as at_most_weighted_clauses, fits},
 };
@@ -33,7 +34,7 @@ use crate::{
 	IntVal,
 	actions::{IntDecisionActions, IntInspectionActions},
 	constraints::int_linear::{DoubleIntVal, LinComparator, shape::BoolShape},
-	lower::{AtMostOneEncoding, EncodeLevel, LoweringContext, LoweringError},
+	lower::{AtMostOneEncoding, CountEncoding, EncodeLevel, LoweringContext, LoweringError},
 	solver::{self, BoolView, IntLitMeaning, view::integer::IntView},
 };
 
@@ -502,7 +503,9 @@ pub(crate) fn encode_bool_shape(
 /// the order literals of the term. A lower bound is the same statement about
 /// how many literals are *false*, which is an upper bound over their negations,
 /// so it is a second network of the same kind rather than a converse of the
-/// first.
+/// first. The count encoding selects the cut network or a totalizer for the
+/// one-directional cases; an equality with the totalizer uses one totalizer for
+/// each direction.
 pub(crate) fn encode_bool_count(
 	slv: &mut LoweringContext<'_>,
 	lits: &[solver::View<bool>],
@@ -518,6 +521,7 @@ pub(crate) fn encode_bool_count(
 		return Ok(false);
 	};
 	let equality = comparator == LinComparator::Equal;
+	let encoding = slv.encode_count_encoding();
 	/// A bound read off `term`, as the order literals that stand for its
 	/// values, which is how a bound that is a decision rather than a constant
 	/// reaches an encoder.
@@ -548,17 +552,14 @@ pub(crate) fn encode_bool_count(
 	// is the negation of an order literal. Each value the bound takes is one
 	// such literal, and the values it takes come from the term's own.
 	let (hi, lo) = (rhs - DoubleIntVal::from(min), rhs - DoubleIntVal::from(max));
-	let Some((reach, complemented)) = count_reading(n, lo, hi, equality) else {
-		return Ok(false);
+	let reach = |greatest: DoubleIntVal| -> Option<usize> {
+		let reach = usize::try_from(greatest.saturating_add(1)).ok()?.min(n);
+		(reach > 0).then_some(reach)
 	};
-	// Priced before the bound is read off the term, because reading it creates
-	// the order literals it is read as, which is part of what the budget
-	// refuses.
-	let clauses = decision_clauses(n, reach, equality);
-	if !slv.count_clauses_fit(clauses) {
-		return Ok(false);
-	}
-	let decision_bound = |slv: &mut LoweringContext<'_>| -> Option<DecisionBound> {
+	let decision_bound = |slv: &mut LoweringContext<'_>,
+	                      complemented: bool,
+	                      reach: usize|
+	 -> Option<DecisionBound> {
 		// The literal that holds exactly where the bound is at least `j`.
 		let lit = |slv: &mut LoweringContext<'_>, j: DoubleIntVal| {
 			let value = IntVal::try_from(rhs - j + 1).ok()?;
@@ -598,7 +599,53 @@ pub(crate) fn encode_bool_count(
 		})
 	};
 
-	let Some(bound) = decision_bound(slv) else {
+	if encoding == CountEncoding::Totalizer && equality {
+		// A totalizer reads only forwards, so equality takes one totalizer for
+		// each direction: `count <= bound` and `n - count <= n - bound`.
+		let Some(direct_reach) = reach(hi) else {
+			return Ok(false);
+		};
+		let Some(complement_reach) = reach(width - lo) else {
+			return Ok(false);
+		};
+		let clauses = totalizer_decision_clauses(n, direct_reach)
+			.saturating_add(totalizer_decision_clauses(n, complement_reach));
+		if !slv.count_clauses_fit(clauses) {
+			return Ok(false);
+		}
+		let Some(bound) = decision_bound(slv, false, direct_reach) else {
+			return Ok(false);
+		};
+		let Some(complement) = decision_bound(slv, true, complement_reach) else {
+			return Ok(false);
+		};
+		slv.spend_count_clauses(clauses);
+		equal_decision_totalizer(
+			slv,
+			lits,
+			&bound.at_least,
+			bound.floor,
+			&complement.at_least,
+			complement.floor,
+			reif,
+		)?;
+		return Ok(true);
+	}
+
+	let Some((reach, complemented)) = count_reading(n, lo, hi, equality) else {
+		return Ok(false);
+	};
+	// Priced before the bound is read off the term, because reading it creates
+	// the order literals it is read as, which is part of what the budget
+	// refuses.
+	let clauses = match encoding {
+		CountEncoding::Network => decision_clauses(n, reach, equality),
+		CountEncoding::Totalizer => totalizer_decision_clauses(n, reach),
+	};
+	if !slv.count_clauses_fit(clauses) {
+		return Ok(false);
+	}
+	let Some(bound) = decision_bound(slv, complemented, reach) else {
 		return Ok(false);
 	};
 	slv.spend_count_clauses(clauses);
@@ -610,7 +657,7 @@ pub(crate) fn encode_bool_count(
 		// converse would take a second network over the other side.
 		equal_decision(slv, lits, &bound.at_least, bound.floor, bound.cap, reif)?;
 	} else {
-		at_most_decision(slv, lits, &bound.at_least, bound.floor, reif)?;
+		at_most_decision(slv, lits, &bound.at_least, bound.floor, encoding, reif)?;
 	}
 	Ok(true)
 }

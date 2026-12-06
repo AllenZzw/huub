@@ -21,8 +21,8 @@ use crate::{
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue, LinearExplanation},
 	},
 	lower::{
-		AtMostOneEncoding, CardinalityEncoding, EncodeLevel, Lowerer, LoweringError, LoweringMap,
-		PseudoBooleanEncoding,
+		AtMostOneEncoding, CardinalityEncoding, CountEncoding, EncodeLevel, Lowerer, LoweringError,
+		LoweringMap, PseudoBooleanEncoding,
 	},
 	model::{Model, deserialize::AnyView as ModelView, expressions::IntLinearExp},
 	solver::{
@@ -535,7 +535,23 @@ impl Model {
 		&self,
 		vars: &[V],
 	) -> Vec<Vec<Value>> {
-		let lowered = self.clone().lower().encode_count(true).to_solver();
+		self.solutions_lowered_count_with(vars, Lowerer::DEFAULT_ENCODE_COUNT_ENCODING)
+	}
+
+	/// The sorted solutions over `vars` of the model lowered with the count of
+	/// literals into a decision stated with `encoding`, and nothing else
+	/// encoded.
+	pub(crate) fn solutions_lowered_count_with<V: Into<ModelView> + Clone>(
+		&self,
+		vars: &[V],
+		encoding: CountEncoding,
+	) -> Vec<Vec<Value>> {
+		let lowered = self
+			.clone()
+			.lower()
+			.encode_count(true)
+			.encode_count_encoding(encoding)
+			.to_solver();
 		Self::solutions_of(lowered, vars)
 	}
 

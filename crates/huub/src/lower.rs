@@ -131,6 +131,23 @@ pub enum CollectTerms {
 	EqualAll,
 }
 
+/// The encoding of a count of Boolean terms against an integer decision, the
+/// equality `Σ xᵢ = y` that gathering like terms creates.
+///
+/// This is separate from [`CardinalityEncoding`], whose encodings are stated
+/// for a constant bound. The count against a decision needs its bound read off
+/// one side or both, so the full sorting network has no separate variant here:
+/// [`CountEncoding::Network`] is the odd-even merge network cut to the outputs
+/// that the decision reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CountEncoding {
+	/// The odd-even merge network, cut to the outputs that the bound reads.
+	Network,
+	/// The totalizer: a balanced tree of unary counters.
+	Totalizer,
+}
+
 /// How much of the Boolean linear constraint population is turned into clauses
 /// during lowering, rather than being left to a propagator.
 ///
@@ -271,10 +288,15 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	#[builder(default = Lowerer::DEFAULT_ENCODE_CARD)]
 	encode_card: CardinalityEncoding,
 	/// Whether a count of Boolean terms into an integer decision is stated as
-	/// one cardinality network read in both directions, rather than left to
-	/// its propagators.
+	/// an encoded count rather than left to its propagators, with
+	/// [`encode_count_encoding`](Lowerer::encode_count_encoding) selecting the
+	/// encoding.
 	#[builder(default = Lowerer::DEFAULT_ENCODE_COUNT)]
 	encode_count: bool,
+	/// The encoding that a count of Boolean terms into an integer decision is
+	/// stated with when [`encode_count`](Lowerer::encode_count) is enabled.
+	#[builder(default = Lowerer::DEFAULT_ENCODE_COUNT_ENCODING)]
+	encode_count_encoding: CountEncoding,
 	/// The most clauses that one at-most-one, cardinality, or pseudo-Boolean
 	/// constraint may be stated in; one that would take more is left to its
 	/// propagators although [`encode`](Lowerer::encode) reaches its level.
@@ -526,8 +548,9 @@ pub(crate) struct LoweringOptions {
 	/// Whether the Boolean terms of a linear constraint that share a
 	/// coefficient are gathered into a sum decision before it is lowered.
 	pub(crate) collect_terms: CollectTerms,
-	/// The number of clauses that one lowering states as counting networks
-	/// before it leaves the counts that follow to their propagators.
+	/// The number of clauses that one lowering states for counting
+	/// constraints before it leaves the counts that follow to their
+	/// propagators.
 	pub(crate) count_budget: usize,
 	/// How much of the Boolean linear constraint population to turn into
 	/// clauses rather than leave to a propagator.
@@ -536,9 +559,10 @@ pub(crate) struct LoweringOptions {
 	pub(crate) encode_amo: AtMostOneEncoding,
 	/// The encoding that cardinality constraints are stated with.
 	pub(crate) encode_card: CardinalityEncoding,
-	/// Whether a count of Boolean terms into an integer decision is stated as
-	/// a cardinality network.
+	/// Whether a count of Boolean terms into an integer decision is encoded.
 	pub(crate) encode_count: bool,
+	/// The encoding of a count of Boolean terms into an integer decision.
+	pub(crate) encode_count_encoding: CountEncoding,
 	/// The most clauses one encoded constraint may be stated in, if limited.
 	pub(crate) encode_max_clauses: Option<usize>,
 	/// The greatest bound, as a percentage of what the terms can reach, that
@@ -923,6 +947,13 @@ impl Lowerer {
 	/// rather than as a level of the Boolean ladder, and leaving it to its
 	/// propagators is the baseline of that measurement.
 	pub const DEFAULT_ENCODE_COUNT: bool = false;
+	/// The default value when
+	/// [`encode_count_encoding`](Lowerer::encode_count_encoding) is not
+	/// explicitly set.
+	///
+	/// The network is the behaviour of the count encoding before the totalizer
+	/// was made selectable.
+	pub const DEFAULT_ENCODE_COUNT_ENCODING: CountEncoding = CountEncoding::Network;
 	/// The value that [`encode_max_clauses`](Lowerer::encode_max_clauses) has
 	/// when it is not explicitly set: no limit.
 	pub const DEFAULT_ENCODE_MAX_CLAUSES: Option<usize> = None;
@@ -1104,6 +1135,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			encode_amo: complete.encode_amo,
 			encode_card: complete.encode_card,
 			encode_count: complete.encode_count,
+			encode_count_encoding: complete.encode_count_encoding,
 			encode_max_clauses: complete.encode_max_clauses,
 			encode_max_ratio: complete.encode_max_ratio,
 			encode_max_terms: complete.encode_max_terms,
@@ -1187,6 +1219,7 @@ impl LowererComplete<&mut Model> {
 			encode_amo,
 			encode_card,
 			encode_count,
+			encode_count_encoding,
 			encode_max_clauses,
 			encode_max_ratio,
 			encode_max_terms,
@@ -1293,6 +1326,7 @@ impl LowererComplete<&mut Model> {
 				encode_amo,
 				encode_card,
 				encode_count,
+				encode_count_encoding,
 				encode_max_clauses,
 				encode_max_ratio,
 				encode_max_terms,
@@ -1426,6 +1460,12 @@ impl<'a> LoweringContext<'a> {
 	/// a cardinality network rather than left to its propagators.
 	pub(crate) fn encode_count(&self) -> bool {
 		self.options.encode_count
+	}
+
+	/// The encoding used for a count of Boolean terms into an integer
+	/// decision.
+	pub(crate) fn encode_count_encoding(&self) -> CountEncoding {
+		self.options.encode_count_encoding
 	}
 
 	/// The amount of the Boolean linear constraint population that is to be
@@ -1938,8 +1978,8 @@ impl LoweringMapBuilder {
 						};
 						let card = dom.card();
 						let order_enc = if def.eager_order
-							|| def.eager_direct || card.is_some()
-							&& card.unwrap() <= self.int_eager_limit
+							|| def.eager_direct
+							|| card.is_some() && card.unwrap() <= self.int_eager_limit
 						{
 							LiteralStrategy::Eager
 						} else {
@@ -1967,8 +2007,8 @@ impl LoweringMapBuilder {
 							.maybe_polarity(def.polarity.resolve())
 							.view();
 						match view.0 {
-							// Register solver Boolean decision used to represent a model integer
-							// decision.
+							// Register solver Boolean decision used to
+							// represent a model integer decision.
 							solver::IntView::Bool(lin) if tracing::enabled!(target: "reverse_map", tracing::Level::TRACE) =>
 							{
 								tracing::trace!(

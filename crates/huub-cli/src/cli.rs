@@ -209,12 +209,16 @@ pub struct Cli<'a> {
 	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliPseudoBooleanEncoding::Gte, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_pb: CliPseudoBooleanEncoding,
 	/// State a count of Boolean terms against an integer decision, `Σ xᵢ = y`
-	/// as the like-term rewrite creates it, as one cardinality network read in
-	/// both directions, rather than leaving it to its propagators, at any
-	/// `--encode` level. It does not read `--encode-card`, which is for a count
-	/// against a constant.
+	/// as the like-term rewrite creates it, with the encoding selected by
+	/// `--encode-count-encoding`, rather than leaving it to its propagators, at
+	/// any `--encode` level. It does not read `--encode-card`, which is for a
+	/// count against a constant.
 	#[arg(long, help_heading = CLI_SECTION_INIT)]
 	pub(crate) encode_count: bool,
+	/// State a count of Boolean terms against an integer decision with the
+	/// given encoding, once `--encode-count` enables it.
+	#[arg(long, value_enum, value_name = "encoding", default_value_t = CliCountEncoding::Network, help_heading = CLI_SECTION_INIT)]
+	pub(crate) encode_count_encoding: CliCountEncoding,
 	/// Leave an at-most-one, cardinality, or pseudo-Boolean constraint with
 	/// more terms than this to its propagators, although `--encode` reaches
 	/// its level.
@@ -363,6 +367,15 @@ pub(crate) enum CliCollectTerms {
 	/// Gather every term that shares a coefficient, Boolean or integer, into
 	/// a sum.
 	EqualAll,
+}
+
+/// Count-equation encodings exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliCountEncoding {
+	/// An odd-even merge network cut to the outputs that the bound reads.
+	Network,
+	/// A tree of unary counters.
+	Totalizer,
 }
 
 /// Boolean linear encoding levels exposed through the CLI.
@@ -598,6 +611,7 @@ impl<'a> Cli<'a> {
 			encode_card: self.encode_card,
 			encode_pb: self.encode_pb,
 			encode_count: self.encode_count,
+			encode_count_encoding: self.encode_count_encoding,
 			encode_max_terms: self.encode_max_terms,
 			encode_max_ratio: self.encode_max_ratio,
 			encode_max_clauses: self.encode_max_clauses,
@@ -669,6 +683,7 @@ impl Debug for Cli<'_> {
 			.field("encode_card", &self.encode_card)
 			.field("encode_pb", &self.encode_pb)
 			.field("encode_count", &self.encode_count)
+			.field("encode_count_encoding", &self.encode_count_encoding)
 			.field("encode_max_terms", &self.encode_max_terms)
 			.field("encode_max_ratio", &self.encode_max_ratio)
 			.field("encode_max_clauses", &self.encode_max_clauses)
@@ -721,7 +736,9 @@ mod tests {
 
 	use clap::ColorChoice;
 
-	use crate::cli::{Cli, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType};
+	use crate::cli::{
+		Cli, CliCountEncoding, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType,
+	};
 
 	#[test]
 	fn bool_args() {
@@ -761,6 +778,18 @@ mod tests {
 		let rendered = err.to_string();
 
 		assert!(rendered.contains("invalid value 'maybe'"));
+	}
+
+	#[test]
+	fn count_encoding_arg() {
+		let cli = Cli::try_parse_from([
+			"huub",
+			"--encode-count-encoding",
+			"totalizer",
+			"instance.fzn.json",
+		])
+		.unwrap();
+		assert_eq!(cli.encode_count_encoding, CliCountEncoding::Totalizer);
 	}
 
 	#[test]

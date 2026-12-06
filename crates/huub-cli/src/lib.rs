@@ -41,8 +41,8 @@ use huub::{
 		LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
 	},
 	lower::{
-		AtMostOneEncoding, CardinalityEncoding, CollectTerms, EncodeLevel, InjectivePropagation,
-		LoweringError, PseudoBooleanEncoding, ReduceType,
+		AtMostOneEncoding, CardinalityEncoding, CollectTerms, CountEncoding, EncodeLevel,
+		InjectivePropagation, LoweringError, PseudoBooleanEncoding, ReduceType,
 	},
 	model::deserialize::{
 		Goal,
@@ -60,8 +60,8 @@ use tracing::{subscriber::set_default, warn};
 pub use crate::cli::Cli;
 use crate::{
 	cli::{
-		CliAtMostOneEncoding, CliCardinalityEncoding, CliCollectTerms, CliEncodeLevel,
-		CliInjectivePropagation, CliLinearExplanation, CliLinearScheduling,
+		CliAtMostOneEncoding, CliCardinalityEncoding, CliCollectTerms, CliCountEncoding,
+		CliEncodeLevel, CliInjectivePropagation, CliLinearExplanation, CliLinearScheduling,
 		CliPseudoBooleanEncoding, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator,
 		CliReduceType, CliSearchStrategy, CliSearchTrigger,
 	},
@@ -122,6 +122,15 @@ impl From<CliCardinalityEncoding> for CardinalityEncoding {
 	}
 }
 
+impl From<CliCountEncoding> for CountEncoding {
+	fn from(value: CliCountEncoding) -> Self {
+		match value {
+			CliCountEncoding::Network => CountEncoding::Network,
+			CliCountEncoding::Totalizer => CountEncoding::Totalizer,
+		}
+	}
+}
+
 impl From<CliCollectTerms> for CollectTerms {
 	fn from(value: CliCollectTerms) -> Self {
 		match value {
@@ -170,6 +179,7 @@ impl<'a> Cli<'a> {
 			.encode_card(self.encode_card.into())
 			.encode_pb(self.encode_pb.into())
 			.encode_count(self.encode_count)
+			.encode_count_encoding(self.encode_count_encoding.into())
 			.maybe_encode_max_terms(self.encode_max_terms)
 			.maybe_encode_max_ratio(self.encode_max_ratio)
 			.maybe_encode_max_clauses(self.encode_max_clauses)
@@ -634,7 +644,7 @@ mod tests {
 			LinearExplanation, LinearScheduling, PseudoBooleanHybrid, PseudoBooleanPropagator,
 		},
 		lower::{
-			AtMostOneEncoding, CardinalityEncoding, CollectTerms, EncodeLevel,
+			AtMostOneEncoding, CardinalityEncoding, CollectTerms, CountEncoding, EncodeLevel,
 			InjectivePropagation, Lowerer, PseudoBooleanEncoding, ReduceType,
 		},
 	};
@@ -669,6 +679,10 @@ mod tests {
 			Lowerer::DEFAULT_ENCODE_PB
 		);
 		assert_eq!(cli.encode_count, Lowerer::DEFAULT_ENCODE_COUNT);
+		assert_eq!(
+			CountEncoding::from(cli.encode_count_encoding),
+			Lowerer::DEFAULT_ENCODE_COUNT_ENCODING
+		);
 		assert_eq!(cli.encode_max_terms, Lowerer::DEFAULT_ENCODE_MAX_TERMS);
 		assert_eq!(cli.encode_max_ratio, Lowerer::DEFAULT_ENCODE_MAX_RATIO);
 		assert_eq!(cli.encode_max_clauses, Lowerer::DEFAULT_ENCODE_MAX_CLAUSES);

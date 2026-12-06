@@ -1,15 +1,18 @@
 //! Encodings of the cardinality constraints, whose bound is a constant or a
-//! decision, with a cardinality network read in one direction or in both.
+//! decision, with a cardinality network or a totalizer read in one direction or
+//! in both.
 //!
 //! The network is Batcher's odd-even merge sort over the literals, cut down to
 //! the outputs a bound has to be read from, and [`decision_clauses`] prices it
-//! without building it.
+//! without building it. The totalizer is a balanced tree of unary counters; a
+//! decision bound that needs both directions uses one totalizer per direction,
+//! because its outputs are stated only forwards.
 
 use itertools::Itertools;
 
 use crate::{
 	constraints::int_linear::encode::{Forward, compared},
-	lower::{CardinalityEncoding, LoweringContext, LoweringError},
+	lower::{CardinalityEncoding, CountEncoding, LoweringContext, LoweringError},
 	solver,
 };
 
@@ -18,12 +21,13 @@ use crate::{
 /// its values: `at_least[i]` holds exactly when the bound is at least `i + 1`,
 /// and `floor` holds when it is at least zero.
 ///
-/// The network raises its `i`th output for any `i + 1` of the literals and for
-/// nothing else, so pairing that output with `at_least[i]` states the bound
-/// where the literals reach it and states nothing where they do not. A bound
-/// the literals cannot reach needs no output of its own: `at_least` runs only
-/// as far as the greatest value the bound can take, and refusing the output
-/// beside it is what the caller passes a constant `false` for.
+/// The selected encoding raises its `i`th output for any `i + 1` of the
+/// literals and for nothing else, so pairing that output with `at_least[i]`
+/// states the bound where the literals reach it and states nothing where they
+/// do not. A bound the literals cannot reach needs no output of its own:
+/// `at_least` runs only as far as the greatest value the bound can take, and
+/// refusing the output beside it is what the caller passes a constant `false`
+/// for.
 ///
 /// `floor` is separate because no output stands beside it: the count is never
 /// negative, so a bound that can be is refused outright rather than compared.
@@ -32,6 +36,7 @@ pub(super) fn at_most_decision(
 	lits: &[solver::View<bool>],
 	at_least: &[solver::View<bool>],
 	floor: Option<solver::View<bool>>,
+	encoding: CountEncoding,
 	reif: Forward,
 ) -> Result<(), LoweringError> {
 	debug_assert!(
@@ -41,7 +46,10 @@ pub(super) fn at_most_decision(
 	if let Some(floor) = floor {
 		slv.add_clause(reif.clause([floor]))?;
 	}
-	let run = counted(slv, lits, at_least.len() - 1, false)?;
+	let run = match encoding {
+		CountEncoding::Network => counted(slv, lits, at_least.len() - 1, false)?,
+		CountEncoding::Totalizer => totalizer(slv, lits, at_least.len())?,
+	};
 	for (i, &bound) in at_least.iter().enumerate() {
 		slv.add_clause(reif.clause([!run[i], bound]))?;
 	}
@@ -173,6 +181,16 @@ pub(super) fn decision_clauses(n: usize, reach: usize, equality: bool) -> usize 
 		.saturating_add(2)
 }
 
+/// An upper bound on the clauses that one directional totalizer in
+/// [`at_most_decision`] states over `n` literals for a bound that takes
+/// `reach` values.
+pub(super) fn totalizer_decision_clauses(n: usize, reach: usize) -> usize {
+	totalizer_clauses(n, reach)
+		.1
+		.saturating_add(reach)
+		.saturating_add(2)
+}
+
 /// Encode that as many literals in `lits` hold as a bound that is a decision
 /// rather than a constant, given as the order literals that stand for its
 /// values: `at_least[i]` holds exactly when the bound is at least `i + 1`,
@@ -214,6 +232,43 @@ pub(super) fn equal_decision(
 		slv.add_clause(reif.clause([run[i], !bound]))?;
 	}
 	Ok(())
+}
+
+/// Encode an equality against a decision with two directional totalizers, the
+/// first stating `count(lits) <= bound` and the second stating `n - count(lits)
+/// <= n - bound`, which is `count(lits) >= bound`.
+///
+/// The totalizer states only the forward direction of each counter, so unlike
+/// [`equal_decision`] it cannot read an output back into an input. Two
+/// directional counters are enough: each one is a sound forward encoding of
+/// one side of the equality, and together they state both sides. This is the
+/// totalizer counterpart of the single exact network in [`equal_decision`].
+pub(super) fn equal_decision_totalizer(
+	slv: &mut LoweringContext<'_>,
+	lits: &[solver::View<bool>],
+	at_least: &[solver::View<bool>],
+	floor: Option<solver::View<bool>>,
+	complement_at_least: &[solver::View<bool>],
+	complement_floor: Option<solver::View<bool>>,
+	reif: Forward,
+) -> Result<(), LoweringError> {
+	debug_assert!(
+		!at_least.is_empty()
+			&& at_least.len() <= lits.len()
+			&& !complement_at_least.is_empty()
+			&& complement_at_least.len() <= lits.len(),
+		"each side of a decision equality is read from one output per value"
+	);
+	at_most_decision(slv, lits, at_least, floor, CountEncoding::Totalizer, reif)?;
+	let negated = lits.iter().map(|&l| !l).collect_vec();
+	at_most_decision(
+		slv,
+		&negated,
+		complement_at_least,
+		complement_floor,
+		CountEncoding::Totalizer,
+		reif,
+	)
 }
 
 /// Two runs sorted greatest first, joined into one, by Batcher's odd-even
@@ -362,9 +417,13 @@ mod tests {
 
 	use crate::{
 		IntVal,
-		constraints::int_linear::encode::{at_most_k_clauses, cardinality::decision_clauses},
+		constraints::int_linear::encode::{
+			at_most_k_clauses,
+			cardinality::{decision_clauses, totalizer_decision_clauses},
+		},
 		lower::{
-			AtMostOneEncoding, CardinalityEncoding, EncodeLevel, Lowerer, PseudoBooleanEncoding,
+			AtMostOneEncoding, CardinalityEncoding, CountEncoding, EncodeLevel, Lowerer,
+			PseudoBooleanEncoding,
 		},
 		model::{Model, deserialize::AnyView as ModelView},
 		solver::{Solver, Status},
@@ -687,16 +746,19 @@ mod tests {
 			};
 			// A model the builder already refuses has no solutions to compare.
 			if posted.is_ok() {
-				assert_eq!(
-					prb.solutions_lowered_count(&decisions),
-					prb.solutions_lowered(
-						&decisions,
-						EncodeLevel::None,
-						Lowerer::DEFAULT_ENCODE_AMO,
-						Lowerer::DEFAULT_ENCODE_PB
-					),
-					"n = {n}, y in {lo}..={hi}, reified = {reified}"
+				let expected = prb.solutions_lowered(
+					&decisions,
+					EncodeLevel::None,
+					Lowerer::DEFAULT_ENCODE_AMO,
+					Lowerer::DEFAULT_ENCODE_PB,
 				);
+				for encoding in [CountEncoding::Network, CountEncoding::Totalizer] {
+					assert_eq!(
+						expected,
+						prb.solutions_lowered_count_with(&decisions, encoding),
+						"n = {n}, y in {lo}..={hi}, reified = {reified}, encoding = {encoding:?}"
+					);
+				}
 			}
 		};
 		// A half-reified constraint that does not hold leaves every literal
@@ -1207,6 +1269,35 @@ mod tests {
 		}
 	}
 
+	/// The totalizer equality is priced as a bound, not as an under-estimate:
+	/// it states two directional totalizers and their channelling clauses, and
+	/// the budget must refuse the count before that combination exceeds it.
+	#[test]
+	fn test_totalizer_count_priced_as_a_bound() {
+		for n in 2..=8 {
+			let mut prb = Model::default();
+			let lits = prb.new_bool_decisions(n);
+			let y = prb.new_int_decision(0..=IntVal::try_from(n).unwrap());
+			let sum = lits[2..]
+				.iter()
+				.fold(lits[0] * 1 + lits[1] * 1, |acc, &l| acc + l * 1);
+			prb.linear(sum).eq(y).post().unwrap();
+			let (slv, _): (Solver, _) = prb
+				.lower()
+				.encode_count(true)
+				.encode_count_encoding(CountEncoding::Totalizer)
+				.to_solver()
+				.unwrap();
+			let stated = slv.init_statistics().clauses;
+			let priced =
+				totalizer_decision_clauses(n, n).saturating_add(totalizer_decision_clauses(n, n));
+			assert!(
+				priced >= stated,
+				"n = {n}: priced {priced} under the stated {stated}"
+			);
+		}
+	}
+
 	/// The count channelled onto a decision that ranges exactly as far as the
 	/// count does, which is the shape as the census finds it most often.
 	#[test]
@@ -1410,16 +1501,19 @@ mod tests {
 						.map(ModelView::from)
 						.chain([ModelView::from(y)])
 						.collect_vec();
-					assert_eq!(
-						prb.solutions_lowered_count(&decisions),
-						prb.solutions_lowered(
-							&decisions,
-							EncodeLevel::None,
-							Lowerer::DEFAULT_ENCODE_AMO,
-							Lowerer::DEFAULT_ENCODE_PB
-						),
-						"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality}"
+					let expected = prb.solutions_lowered(
+						&decisions,
+						EncodeLevel::None,
+						Lowerer::DEFAULT_ENCODE_AMO,
+						Lowerer::DEFAULT_ENCODE_PB,
 					);
+					for encoding in [CountEncoding::Network, CountEncoding::Totalizer] {
+						assert_eq!(
+							expected,
+							prb.solutions_lowered_count_with(&decisions, encoding),
+							"n={n} scale={scale} y in {lo}..={hi} rhs={rhs} eq={equality} encoding={encoding:?}"
+						);
+					}
 				}
 			};
 		for n in 2..=4 {
