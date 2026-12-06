@@ -246,15 +246,16 @@ pub struct Cli<'a> {
 	/// gathers into a sum decision.
 	#[arg(long, value_name = "terms", default_value_t = DEFAULT_COLLECT_MIN, help_heading = CLI_SECTION_INIT)]
 	pub(crate) collect_min: usize,
-	/// Rewrite a residual linear row with more than this many original terms as
-	/// a chain of exact partial sums, each over at most this many terms. The
-	/// experiment compares 8, 16, and 32; the rewrite is off by default.
-	#[arg(long, value_name = "terms", help_heading = CLI_SECTION_INIT)]
-	pub(crate) split_long_linear: Option<usize>,
-	/// Split only a long residual row that no encoder or pseudo-Boolean engine
-	/// took, rather than every qualifying residual row.
-	#[arg(long, help_heading = CLI_SECTION_INIT)]
-	pub(crate) split_fallback_only: bool,
+	/// How a long residual linear row is rewritten as a chain of exact partial
+	/// sums, before shape classification (`all`) or only after its encoder and
+	/// the pseudo-Boolean engine decline it (`fallback`).
+	#[arg(long, value_enum, value_name = "mode", default_value_t = CliSplitLinear::None, help_heading = CLI_SECTION_INIT)]
+	pub(crate) split_linear: CliSplitLinear,
+	/// The greatest number of original terms in one piece of a split linear
+	/// row. The experiment compares 8, 16, and 32; required when
+	/// `--split-linear` is `all` or `fallback`.
+	#[arg(long, value_name = "terms", required_if_eq_any = [("split_linear", "all"), ("split_linear", "fallback")], help_heading = CLI_SECTION_INIT)]
+	pub(crate) split_linear_limit: Option<usize>,
 	/// How a three-term linear equality that packs two decisions into one,
 	/// `xy = d·x + y` with `y` spanning fewer than `d` values, is handled: by
 	/// the two general bounds propagators, by one constant-time bounds
@@ -522,6 +523,17 @@ pub(crate) enum CliSearchTrigger {
 	Restarts,
 }
 
+/// Splitting modes for long residual linear rows exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliSplitLinear {
+	/// Leave every row as it is.
+	None,
+	/// Split every qualifying residual row before shape classification.
+	All,
+	/// Split only a row that no encoder or pseudo-Boolean engine took.
+	Fallback,
+}
+
 /// Reasons for which a value of the `--pb-hybrid` flag is refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PbHybridParseError {
@@ -618,8 +630,8 @@ impl<'a> Cli<'a> {
 			count_budget: self.count_budget,
 			collect_terms: self.collect_terms,
 			collect_min: self.collect_min,
-			split_long_linear: self.split_long_linear,
-			split_fallback_only: self.split_fallback_only,
+			split_linear: self.split_linear,
+			split_linear_limit: self.split_linear_limit,
 			injective: self.injective,
 			linear_scheduling: self.linear_scheduling,
 			linear_explanation: self.linear_explanation,
@@ -690,8 +702,8 @@ impl Debug for Cli<'_> {
 			.field("count_budget", &self.count_budget)
 			.field("collect_terms", &self.collect_terms)
 			.field("collect_min", &self.collect_min)
-			.field("split_long_linear", &self.split_long_linear)
-			.field("split_fallback_only", &self.split_fallback_only)
+			.field("split_linear", &self.split_linear)
+			.field("split_linear_limit", &self.split_linear_limit)
 			.field("injective", &self.injective)
 			.field("linear_scheduling", &self.linear_scheduling)
 			.field("linear_explanation", &self.linear_explanation)
@@ -738,6 +750,7 @@ mod tests {
 
 	use crate::cli::{
 		Cli, CliCountEncoding, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator, CliReduceType,
+		CliSplitLinear,
 	};
 
 	#[test]
@@ -904,21 +917,38 @@ mod tests {
 	}
 
 	#[test]
-	fn split_long_linear_arg() {
+	fn split_linear_arg() {
 		let cli = Cli::try_parse_from(["huub", "instance.fzn.json"]).unwrap();
-		assert_eq!(cli.split_long_linear, None);
-		assert!(!cli.split_fallback_only);
+		assert_eq!(cli.split_linear, CliSplitLinear::None);
+		assert_eq!(cli.split_linear_limit, None);
 
 		let cli = Cli::try_parse_from([
 			"huub",
-			"--split-long-linear",
+			"--split-linear",
+			"all",
+			"--split-linear-limit",
 			"16",
-			"--split-fallback-only",
 			"instance.fzn.json",
 		])
 		.unwrap();
-		assert_eq!(cli.split_long_linear, Some(16));
-		assert!(cli.split_fallback_only);
+		assert_eq!(cli.split_linear, CliSplitLinear::All);
+		assert_eq!(cli.split_linear_limit, Some(16));
+
+		let cli = Cli::try_parse_from([
+			"huub",
+			"--split-linear",
+			"fallback",
+			"--split-linear-limit",
+			"8",
+			"instance.fzn.json",
+		])
+		.unwrap();
+		assert_eq!(cli.split_linear, CliSplitLinear::Fallback);
+		assert_eq!(cli.split_linear_limit, Some(8));
+
+		let err = Cli::try_parse_from(["huub", "--split-linear", "all", "instance.fzn.json"])
+			.unwrap_err();
+		assert!(err.to_string().contains("--split-linear-limit"));
 	}
 
 	#[test]

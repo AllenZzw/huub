@@ -344,8 +344,8 @@ fn classify(
 /// read off the coefficients. `r` and `full_reif` are the reification literal
 /// and whether it asks for the converse direction as well.
 ///
-/// When [`LoweringMode::split_fallback`] is set, a row that neither its
-/// shape's encoder nor the pseudo-Boolean engine took is split before its
+/// When [`LoweringMode::split_fallback`] carries a limit, a row that neither
+/// its shape's encoder nor the pseudo-Boolean engine took is split before its
 /// propagators are posted. The resulting definitions and final row are
 /// lowered with splitting disabled, so the rewrite cannot run twice on the
 /// same row.
@@ -404,13 +404,12 @@ pub(crate) fn lower_normalized(
 	if taken {
 		return Ok(());
 	}
-	if mode.split_fallback
-		&& let Some(limit) = slv.split_long_linear()
+	if let Some(limit) = mode.split_fallback
 		&& let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit)
 	{
 		let nested = LoweringMode {
 			propagation: mode.propagation,
-			split_fallback: false,
+			split_fallback: None,
 		};
 		census::with_origin("split-fallback-definition", || {
 			for definition in &chain.definitions {

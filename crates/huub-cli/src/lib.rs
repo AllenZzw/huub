@@ -42,7 +42,7 @@ use huub::{
 	},
 	lower::{
 		AtMostOneEncoding, CardinalityEncoding, CollectTerms, CountEncoding, EncodeLevel,
-		InjectivePropagation, LoweringError, PseudoBooleanEncoding, ReduceType,
+		InjectivePropagation, LoweringError, PseudoBooleanEncoding, ReduceType, SplitLinear,
 	},
 	model::deserialize::{
 		Goal,
@@ -63,7 +63,7 @@ use crate::{
 		CliAtMostOneEncoding, CliCardinalityEncoding, CliCollectTerms, CliCountEncoding,
 		CliEncodeLevel, CliInjectivePropagation, CliLinearExplanation, CliLinearScheduling,
 		CliPseudoBooleanEncoding, CliPseudoBooleanHybrid, CliPseudoBooleanPropagator,
-		CliReduceType, CliSearchStrategy, CliSearchTrigger,
+		CliReduceType, CliSearchStrategy, CliSearchTrigger, CliSplitLinear,
 	},
 	trace::ReverseMap,
 };
@@ -131,6 +131,21 @@ impl From<CliCountEncoding> for CountEncoding {
 	}
 }
 
+/// Combine the split mode and its threshold into the lowering policy.
+///
+/// Clap requires the threshold when the mode is `all` or `fallback`, so a
+/// missing threshold there is a programming error rather than a user error.
+fn split_linear(mode: CliSplitLinear, limit: Option<usize>) -> SplitLinear {
+	match (mode, limit) {
+		(CliSplitLinear::None, _) => SplitLinear::Off,
+		(CliSplitLinear::All, Some(limit)) => SplitLinear::All(limit),
+		(CliSplitLinear::Fallback, Some(limit)) => SplitLinear::Fallback(limit),
+		(CliSplitLinear::All | CliSplitLinear::Fallback, None) => {
+			unreachable!("clap requires --split-linear-limit for an enabled split mode")
+		}
+	}
+}
+
 impl From<CliCollectTerms> for CollectTerms {
 	fn from(value: CliCollectTerms) -> Self {
 		match value {
@@ -186,8 +201,7 @@ impl<'a> Cli<'a> {
 			.count_budget(self.count_budget)
 			.collect_terms(self.collect_terms.into())
 			.collect_min(self.collect_min)
-			.maybe_split_long_linear(self.split_long_linear)
-			.split_fallback_only(self.split_fallback_only)
+			.split_linear(split_linear(self.split_linear, self.split_linear_limit))
 			.injective(self.injective.into())
 			.linear_scheduling(self.linear_scheduling.into())
 			.linear_explanation(self.linear_explanation.into())
@@ -649,7 +663,10 @@ mod tests {
 		},
 	};
 
-	use crate::cli::{Cli, CliReduceType};
+	use crate::{
+		cli::{Cli, CliReduceType},
+		split_linear,
+	};
 
 	#[test]
 	fn reduce_type_conversion() {
@@ -692,10 +709,9 @@ mod tests {
 			Lowerer::DEFAULT_COLLECT_TERMS
 		);
 		assert_eq!(cli.collect_min, Lowerer::DEFAULT_COLLECT_MIN);
-		assert_eq!(cli.split_long_linear, Lowerer::DEFAULT_SPLIT_LONG_LINEAR);
 		assert_eq!(
-			cli.split_fallback_only,
-			Lowerer::DEFAULT_SPLIT_FALLBACK_ONLY
+			split_linear(cli.split_linear, cli.split_linear_limit),
+			Lowerer::DEFAULT_SPLIT_LINEAR
 		);
 		assert_eq!(
 			InjectivePropagation::from(cli.injective),

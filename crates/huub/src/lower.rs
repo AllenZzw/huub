@@ -368,14 +368,10 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// Whether to enable asking reason eagerly in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_REASON_EAGER)]
 	reason_eager: bool,
-	/// The greatest number of original terms in one group when a long residual
-	/// linear row is rewritten as a chain of partial sums, or [`None`] to leave
-	/// every row as it is.
-	split_long_linear: Option<usize>,
-	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
-	/// took, rather than every qualifying residual row.
-	#[builder(default = Lowerer::DEFAULT_SPLIT_FALLBACK_ONLY)]
-	split_fallback_only: bool,
+	/// Whether and when a long residual linear row is rewritten as a chain of
+	/// partial sums, and the greatest number of original terms in one piece.
+	#[builder(default = Lowerer::DEFAULT_SPLIT_LINEAR)]
+	split_linear: SplitLinear,
 	/// Whether to enable the bounded variable elimination in the SAT solver.
 	#[builder(default = Lowerer::DEFAULT_VARIABLE_ELIMINATION)]
 	variable_elimination: bool,
@@ -586,12 +582,9 @@ pub(crate) struct LoweringOptions {
 	/// The propagator that the plain Boolean linear rows which are not stated
 	/// as clauses are given.
 	pub(crate) pb_propagator: PseudoBooleanPropagator,
-	/// The greatest number of original terms in one group when a long residual
-	/// linear row is rewritten as a chain of partial sums.
-	pub(crate) split_long_linear: Option<usize>,
-	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
-	/// took, rather than every qualifying residual row.
-	pub(crate) split_fallback_only: bool,
+	/// Whether and when a long residual linear row is rewritten as a chain of
+	/// partial sums, and the greatest number of original terms in one piece.
+	pub(crate) split_linear: SplitLinear,
 }
 
 /// The clausal encoding that a pseudo-Boolean constraint is stated with, once
@@ -632,6 +625,27 @@ pub enum ReduceType {
 	Sqrt = 1,
 	/// Logarithmic reduction target (CaDiCaL `reduceopt` value `2`).
 	Log = 2,
+}
+
+/// How a long residual linear row is rewritten as a chain of exact partial
+/// sums, each over at most the given number of original terms.
+///
+/// The rewrite runs after gathering like terms. In [`SplitLinear::All`] mode
+/// every qualifying residual row is split before shape classification. In
+/// [`SplitLinear::Fallback`] mode a row is split only after its shape encoder
+/// and the pseudo-Boolean engine have both declined it. [`SplitLinear::Off`]
+/// leaves every row as it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SplitLinear {
+	/// Leave every row as it is.
+	Off,
+	/// Split every qualifying residual row, in pieces of at most the given
+	/// number of original terms, before shape classification.
+	All(usize),
+	/// Split only a row that no encoder or pseudo-Boolean engine took, in
+	/// pieces of at most the given number of original terms.
+	Fallback(usize),
 }
 
 impl GoalPolarity {
@@ -1030,20 +1044,12 @@ impl Lowerer {
 	/// The default value when [`restart`](Lowerer::restart) is not explicitly
 	/// set.
 	pub const DEFAULT_RESTART: bool = false;
-	/// The default value when
-	/// [`split_fallback_only`](Lowerer::split_fallback_only) is not explicitly
-	/// set.
-	///
-	/// The split rewrite is applied before shape classification by default;
-	/// restricting it to rows that fall back to their propagators is an
-	/// experiment of its own.
-	pub const DEFAULT_SPLIT_FALLBACK_ONLY: bool = false;
-	/// The default value when
-	/// [`split_long_linear`](Lowerer::split_long_linear) is not explicitly set.
+	/// The default value when [`split_linear`](Lowerer::split_linear) is not
+	/// explicitly set.
 	///
 	/// Splitting a row is an opt-in rewrite, evaluated against the propagation
 	/// of the row as it is.
-	pub const DEFAULT_SPLIT_LONG_LINEAR: Option<usize> = None;
+	pub const DEFAULT_SPLIT_LINEAR: SplitLinear = SplitLinear::Off;
 	/// The default value when [`subsumption`](Lowerer::subsumption) is not
 	/// explicitly set.
 	pub const DEFAULT_SUBSUMPTION: bool = false;
@@ -1154,8 +1160,7 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			reduce_type: complete.reduce_type,
 			restart: complete.restart,
 			reason_eager: complete.reason_eager,
-			split_long_linear: complete.split_long_linear,
-			split_fallback_only: complete.split_fallback_only,
+			split_linear: complete.split_linear,
 			subsumption: complete.subsumption,
 			variable_elimination: complete.variable_elimination,
 			vivification: complete.vivification,
@@ -1239,8 +1244,7 @@ impl LowererComplete<&mut Model> {
 			restart,
 			subsumption,
 			reason_eager,
-			split_fallback_only,
-			split_long_linear,
+			split_linear,
 			variable_elimination,
 			vivification,
 			objective,
@@ -1336,8 +1340,7 @@ impl LowererComplete<&mut Model> {
 				linear_scheduling,
 				pb_hybrid,
 				pb_propagator,
-				split_fallback_only,
-				split_long_linear,
+				split_linear,
 			},
 		);
 		let lowered = model
@@ -1434,16 +1437,10 @@ impl<'a> LoweringContext<'a> {
 		self.options.collect_terms
 	}
 
-	/// The greatest number of original terms in one group when a long residual
-	/// linear row is rewritten as a chain of partial sums, if enabled.
-	pub(crate) fn split_long_linear(&self) -> Option<usize> {
-		self.options.split_long_linear
-	}
-
-	/// Whether to split only the rows that no encoder or pseudo-Boolean engine
-	/// took.
-	pub(crate) fn split_fallback_only(&self) -> bool {
-		self.options.split_fallback_only
+	/// Whether and when a long residual linear row is rewritten as a chain of
+	/// partial sums, and the greatest number of original terms in one piece.
+	pub(crate) fn split_linear(&self) -> SplitLinear {
+		self.options.split_linear
 	}
 
 	/// The encoding that the at-most-one family is stated with.

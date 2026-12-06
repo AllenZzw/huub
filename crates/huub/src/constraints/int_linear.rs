@@ -71,7 +71,7 @@ use crate::{
 		reason_ty,
 	},
 	helpers::overflow::{OverflowMode, OverflowPossible},
-	lower::{CollectTerms, LoweringContext, LoweringError},
+	lower::{CollectTerms, LoweringContext, LoweringError, SplitLinear},
 	model::{self, expressions::proposition::PropositionConstraint},
 	solver::{self, Polarity, view::integer::IntView},
 	views::{LinearBoolView, LinearView},
@@ -615,7 +615,7 @@ where
 						false,
 						LoweringMode {
 							propagation,
-							split_fallback: false,
+							split_fallback: None,
 						},
 					)?;
 				}
@@ -643,15 +643,15 @@ where
 
 /// Lower a residual row after like-term gathering.
 ///
-/// With the default split mode, first rewrite the row as a chain of shorter
-/// rows when the split threshold is set and the row qualifies. The rewrite
-/// runs before shape classification, so every row it creates is encoded or
-/// propagated like any other row. It is not applied to the definitional rows
-/// that gathering creates, nor to the rows the rewrite creates itself.
+/// With [`SplitLinear::All`], first rewrite the row as a chain of shorter rows
+/// when it is longer than the limit. The rewrite runs before shape
+/// classification, so every row it creates is encoded or propagated like any
+/// other row. It is not applied to the definitional rows that gathering
+/// creates, nor to the rows the rewrite creates itself.
 ///
-/// With [`split_fallback_only`](LoweringContext::split_fallback_only) set,
-/// the row is first offered to its ordinary encoder and to the pseudo-Boolean
-/// engine, and only split when neither takes it.
+/// With [`SplitLinear::Fallback`], the row is first offered to its ordinary
+/// encoder and to the pseudo-Boolean engine, and only split when neither takes
+/// it. [`SplitLinear::Off`] leaves the row as it is.
 fn lower_residual(
 	slv: &mut LoweringContext<'_>,
 	terms: Vec<solver::View<IntVal>>,
@@ -661,54 +661,57 @@ fn lower_residual(
 	full_reif: bool,
 	propagation: LinearPropagation,
 ) -> Result<(), LoweringError> {
-	if slv.split_fallback_only() {
-		return lower_normalized(
-			slv,
-			terms,
-			comparator,
-			rhs,
-			r,
-			full_reif,
-			LoweringMode {
-				propagation,
-				split_fallback: true,
-			},
-		);
-	}
-	if let Some(limit) = slv.split_long_linear()
-		&& let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit)
-	{
-		census::with_origin("split-definition", || {
-			for definition in &chain.definitions {
-				lower_normalized(
-					slv,
-					definition.terms(),
-					LinComparator::Equal,
-					0,
-					None,
-					false,
-					LoweringMode {
-						propagation,
-						split_fallback: false,
-					},
-				)?;
-			}
-			Ok::<_, LoweringError>(())
-		})?;
-		return census::with_origin("split-residual", || {
-			lower_normalized(
+	match slv.split_linear() {
+		SplitLinear::Fallback(limit) => {
+			return lower_normalized(
 				slv,
-				chain.terms,
+				terms,
 				comparator,
-				chain.rhs,
+				rhs,
 				r,
 				full_reif,
 				LoweringMode {
 					propagation,
-					split_fallback: false,
+					split_fallback: Some(limit),
 				},
-			)
-		});
+			);
+		}
+		SplitLinear::All(limit) => {
+			if let Some(chain) = split::Split::new(slv, &terms, comparator, rhs, limit) {
+				census::with_origin("split-definition", || {
+					for definition in &chain.definitions {
+						lower_normalized(
+							slv,
+							definition.terms(),
+							LinComparator::Equal,
+							0,
+							None,
+							false,
+							LoweringMode {
+								propagation,
+								split_fallback: None,
+							},
+						)?;
+					}
+					Ok::<_, LoweringError>(())
+				})?;
+				return census::with_origin("split-residual", || {
+					lower_normalized(
+						slv,
+						chain.terms,
+						comparator,
+						chain.rhs,
+						r,
+						full_reif,
+						LoweringMode {
+							propagation,
+							split_fallback: None,
+						},
+					)
+				});
+			}
+		}
+		SplitLinear::Off => {}
 	}
 	lower_normalized(
 		slv,
@@ -719,7 +722,7 @@ fn lower_residual(
 		full_reif,
 		LoweringMode {
 			propagation,
-			split_fallback: false,
+			split_fallback: None,
 		},
 	)
 }
@@ -805,15 +808,15 @@ pub(crate) struct LinearPropagation {
 	pub(crate) explanation: LinearExplanation,
 }
 
-/// How a normalized row is lowered: its propagator settings, and whether the
-/// split rewrite waits until encoding has declined.
+/// How a normalized row is lowered: its propagator settings, and the split
+/// limit when the split rewrite waits until encoding has declined.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoweringMode {
 	/// The scheduling and explanation of the row's propagators.
 	pub(crate) propagation: LinearPropagation,
-	/// Whether splitting is restricted to rows that no encoder or
-	/// pseudo-Boolean engine took.
-	pub(crate) split_fallback: bool,
+	/// The split limit when splitting is restricted to rows that no encoder or
+	/// pseudo-Boolean engine took, or [`None`] when it must not run here.
+	pub(crate) split_fallback: Option<usize>,
 }
 
 /// The result of normalizing the terms of an [`IntLinear`] constraint.
@@ -941,10 +944,10 @@ fn saturate(val: DoubleIntVal) -> IntVal {
 fn term_part(slv: &LoweringContext<'_>, t: &solver::View<IntVal>) -> Option<TermPart> {
 	match t.0 {
 		IntView::Const(_) => None,
-		// A Boolean term is `s·b + o` over a two-valued decision, so it takes part
-		// on the same footing as an integer one. Its span is always one, which is
-		// what makes the uniqueness test free whenever the other coefficient
-		// exceeds one.
+		// A Boolean term is `s·b + o` over a two-valued decision, so it takes
+		// part on the same footing as an integer one. Its span is always one,
+		// which is what makes the uniqueness test free whenever the other
+		// coefficient exceeds one.
 		IntView::Bool(v) => Some(TermPart {
 			max: 1,
 			min: 0,
@@ -976,7 +979,7 @@ mod tests {
 			DoubleIntVal, LinComparator, LinearExplanation, LinearScheduling, NormalizedRhs,
 			PseudoBooleanEngine, PseudoBooleanPropagator, gcd, normalize_rhs,
 		},
-		lower::EncodeLevel,
+		lower::{EncodeLevel, SplitLinear},
 		model::{Model, view::View},
 		solver::{self, Solver, Status},
 	};
@@ -1680,12 +1683,12 @@ mod tests {
 			_ => unreachable!(),
 		}
 
-		let (mut slv, map): (Solver, _) = prb
-			.lower()
-			.maybe_split_long_linear(split)
-			.split_fallback_only(split_fallback)
-			.to_solver()
-			.unwrap();
+		let split = match (split, split_fallback) {
+			(None, _) => SplitLinear::Off,
+			(Some(limit), false) => SplitLinear::All(limit),
+			(Some(limit), true) => SplitLinear::Fallback(limit),
+		};
+		let (mut slv, map): (Solver, _) = prb.lower().split_linear(split).to_solver().unwrap();
 		let mut vars: Vec<solver::AnyView> = lits
 			.iter()
 			.map(|&lit| map.get_any(&mut slv, lit.into()))
@@ -1730,7 +1733,7 @@ mod tests {
 		prb.linear(sum).ne(4).post().unwrap();
 		let (slv, _): (Solver, _) = prb
 			.lower()
-			.maybe_split_long_linear(Some(8))
+			.split_linear(SplitLinear::All(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 0);
@@ -1750,7 +1753,7 @@ mod tests {
 		let (slv, _): (Solver, _) = prb
 			.lower()
 			.encode(EncodeLevel::Clause)
-			.maybe_split_long_linear(Some(8))
+			.split_linear(SplitLinear::All(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 1);
@@ -1758,7 +1761,7 @@ mod tests {
 
 	/// A fallback-only split leaves a row that the encoder takes alone.
 	#[test]
-	fn test_split_fallback_only_leaves_encoded_row_alone() {
+	fn test_split_fallback_leaves_encoded_row_alone() {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(9);
 		let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1769,8 +1772,7 @@ mod tests {
 		let (slv, _): (Solver, _) = prb
 			.lower()
 			.encode(EncodeLevel::Clause)
-			.maybe_split_long_linear(Some(8))
-			.split_fallback_only(true)
+			.split_linear(SplitLinear::Fallback(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 0);
@@ -1778,7 +1780,7 @@ mod tests {
 
 	/// A fallback-only split applies to a row that the encoder declines.
 	#[test]
-	fn test_split_fallback_only_splits_propagated_row() {
+	fn test_split_fallback_splits_propagated_row() {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(9);
 		let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1789,8 +1791,7 @@ mod tests {
 		let (slv, _): (Solver, _) = prb
 			.lower()
 			.encode(EncodeLevel::None)
-			.maybe_split_long_linear(Some(8))
-			.split_fallback_only(true)
+			.split_linear(SplitLinear::Fallback(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 1);
@@ -1799,7 +1800,7 @@ mod tests {
 	/// A fallback-only split applies when a per-row limit is what makes the
 	/// encoder decline.
 	#[test]
-	fn test_split_fallback_only_splits_after_row_limit() {
+	fn test_split_fallback_splits_after_row_limit() {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(9);
 		let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1811,8 +1812,7 @@ mod tests {
 			.lower()
 			.encode(EncodeLevel::Cardinality)
 			.maybe_encode_max_terms(Some(8))
-			.maybe_split_long_linear(Some(8))
-			.split_fallback_only(true)
+			.split_linear(SplitLinear::Fallback(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 1);
@@ -1821,7 +1821,7 @@ mod tests {
 	/// A fallback-only split leaves a row that the pseudo-Boolean engine takes
 	/// alone.
 	#[test]
-	fn test_split_fallback_only_leaves_pb_engine_row_alone() {
+	fn test_split_fallback_leaves_pb_engine_row_alone() {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(9);
 		let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1833,8 +1833,7 @@ mod tests {
 			.lower()
 			.encode(EncodeLevel::None)
 			.pb_propagator(PseudoBooleanPropagator::Counting)
-			.maybe_split_long_linear(Some(8))
-			.split_fallback_only(true)
+			.split_linear(SplitLinear::Fallback(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 0);
@@ -1843,7 +1842,7 @@ mod tests {
 	/// A fallback-only split preserves the solution set of `<=`, `=`, half-
 	/// reified, and fully reified rows.
 	#[test]
-	fn test_split_fallback_only_preserves_solutions() {
+	fn test_split_fallback_preserves_solutions() {
 		for comparator in [LinComparator::LessEq, LinComparator::Equal] {
 			for reif in 0..=2 {
 				assert_eq!(
@@ -1857,7 +1856,7 @@ mod tests {
 
 	/// A fallback-only split does not run again on the row it creates.
 	#[test]
-	fn test_split_fallback_only_does_not_split_again() {
+	fn test_split_fallback_does_not_split_again() {
 		let mut prb = Model::default();
 		let lits = prb.new_bool_decisions(20);
 		let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1868,8 +1867,7 @@ mod tests {
 		let (slv, _): (Solver, _) = prb
 			.lower()
 			.encode(EncodeLevel::None)
-			.maybe_split_long_linear(Some(8))
-			.split_fallback_only(true)
+			.split_linear(SplitLinear::Fallback(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 2);
@@ -1879,7 +1877,7 @@ mod tests {
 	/// `ceil(n / limit) - 1` partial sums.
 	#[test]
 	fn test_split_long_linear_partial_sum_count() {
-		let auxiliary_count = |terms: usize, split: Option<usize>| {
+		let auxiliary_count = |terms: usize, split: SplitLinear| {
 			let mut prb = Model::default();
 			let lits = prb.new_bool_decisions(terms);
 			let mut sum = lits[0] * 1 + lits[1] * 1;
@@ -1887,18 +1885,14 @@ mod tests {
 				sum += lit;
 			}
 			prb.linear(sum).le(4).post().unwrap();
-			let (slv, _): (Solver, _) = prb
-				.lower()
-				.maybe_split_long_linear(split)
-				.to_solver()
-				.unwrap();
+			let (slv, _): (Solver, _) = prb.lower().split_linear(split).to_solver().unwrap();
 			slv.init_statistics().int_decisions
 		};
 
-		assert_eq!(auxiliary_count(8, Some(8)), 0);
-		assert_eq!(auxiliary_count(9, Some(8)), 1);
-		assert_eq!(auxiliary_count(20, Some(8)), 2);
-		assert_eq!(auxiliary_count(9, None), 0);
+		assert_eq!(auxiliary_count(8, SplitLinear::All(8)), 0);
+		assert_eq!(auxiliary_count(9, SplitLinear::All(8)), 1);
+		assert_eq!(auxiliary_count(20, SplitLinear::All(8)), 2);
+		assert_eq!(auxiliary_count(9, SplitLinear::Off), 0);
 	}
 
 	/// The split rewrite preserves the solution set of `<=`, `=`, half-reified,
@@ -1934,21 +1928,17 @@ mod tests {
 	/// small, mixed-sign domains rather than Boolean literals.
 	#[test]
 	fn test_split_long_linear_preserves_integer_solutions() {
-		fn solutions(split: Option<usize>) -> Vec<Vec<solver::Value>> {
+		fn solutions(split: SplitLinear) -> Vec<Vec<solver::Value>> {
 			let mut prb = Model::default();
 			let x = prb.new_int_decision(0..=2);
 			let y = prb.new_int_decision(5..=6);
 			let z = prb.new_int_decision(-1..=0);
 			let w = prb.new_int_decision(0..=1);
 			prb.linear(x * 2 - y * 3 + z + w).le(-11).post().unwrap();
-			let (mut slv, map): (Solver, _) = prb
-				.lower()
-				.maybe_split_long_linear(split)
-				.to_solver()
-				.unwrap();
+			let (mut slv, map): (Solver, _) = prb.lower().split_linear(split).to_solver().unwrap();
 			assert_eq!(
 				slv.init_statistics().int_decisions,
-				if split.is_some() { 2 } else { 1 }
+				if split == SplitLinear::Off { 1 } else { 2 }
 			);
 			let vars: Vec<solver::AnyView> = [x, y, z, w]
 				.iter()
@@ -1965,7 +1955,7 @@ mod tests {
 			solns
 		}
 
-		assert_eq!(solutions(None), solutions(Some(2)));
+		assert_eq!(solutions(SplitLinear::Off), solutions(SplitLinear::All(2)));
 	}
 
 	/// The split is applied to the residual after gathering, and the count
@@ -1989,7 +1979,7 @@ mod tests {
 			.encode_count(false)
 			.collect_terms(crate::lower::CollectTerms::EqualBool)
 			.collect_min(4)
-			.maybe_split_long_linear(Some(8))
+			.split_linear(SplitLinear::All(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 3);
@@ -2000,18 +1990,14 @@ mod tests {
 	fn split_int_decisions(
 		x_domain: impl Into<IntSet>,
 		y_domain: impl Into<IntSet>,
-		split: Option<usize>,
+		split: SplitLinear,
 	) -> usize {
 		let mut prb = Model::default();
 		let x = prb.new_int_decision(x_domain);
 		let y = prb.new_int_decision(y_domain);
 		let z = prb.new_bool_decision();
 		prb.linear(x + y + z).le(0).post().unwrap();
-		let (slv, _): (Solver, _) = prb
-			.lower()
-			.maybe_split_long_linear(split)
-			.to_solver()
-			.unwrap();
+		let (slv, _): (Solver, _) = prb.lower().split_linear(split).to_solver().unwrap();
 		slv.init_statistics().int_decisions
 	}
 
@@ -2021,8 +2007,8 @@ mod tests {
 	#[test]
 	fn test_split_long_linear_skips_min_term_bound() {
 		assert_eq!(
-			split_int_decisions(IntVal::MIN..=0, 0..=1, Some(1)),
-			split_int_decisions(IntVal::MIN..=0, 0..=1, None),
+			split_int_decisions(IntVal::MIN..=0, 0..=1, SplitLinear::All(1)),
+			split_int_decisions(IntVal::MIN..=0, 0..=1, SplitLinear::Off),
 		);
 	}
 
@@ -2031,8 +2017,12 @@ mod tests {
 	#[test]
 	fn test_split_long_linear_skips_min_partial_sum() {
 		assert_eq!(
-			split_int_decisions(IntVal::MIN / 2..=0, IntVal::MIN / 2..=0, Some(1)),
-			split_int_decisions(IntVal::MIN / 2..=0, IntVal::MIN / 2..=0, None),
+			split_int_decisions(
+				IntVal::MIN / 2..=0,
+				IntVal::MIN / 2..=0,
+				SplitLinear::All(1)
+			),
+			split_int_decisions(IntVal::MIN / 2..=0, IntVal::MIN / 2..=0, SplitLinear::Off),
 		);
 	}
 
@@ -2059,7 +2049,7 @@ mod tests {
 		prb.linear(sum).le(IntVal::MAX).post().unwrap();
 		let (slv, _): (Solver, _) = prb
 			.lower()
-			.maybe_split_long_linear(Some(8))
+			.split_linear(SplitLinear::All(8))
 			.to_solver()
 			.unwrap();
 		assert_eq!(slv.init_statistics().int_decisions, 0);
